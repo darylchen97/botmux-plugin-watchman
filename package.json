@@ -1,0 +1,34 @@
+{
+  "name": "@botmux-ai/plugin-watchman",
+  "version": "0.1.0",
+  "description": "Botmux plugin: Watchman.",
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "validate": "node ./scripts/validate.mjs",
+    "test": "npm run build && npm run validate",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0"
+  },
+  "files": [
+    "dist/"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "keywords": [
+    "botmux-plugin"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "service": {
+      "mode": "manual"
+    },
+    "id": "watchman",
+    "displayName": "Watchman"
+  }
+}
