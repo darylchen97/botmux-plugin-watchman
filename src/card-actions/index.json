@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/card-actions/v1",
+  "actionPrefixes": [
+    "watchman:"
+  ]
+}

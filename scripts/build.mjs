@@ -4,7 +4,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -40,20 +39,6 @@ function copyStaticFiles(source, target) {
   for (const name of readdirSync(source)) copyStaticFiles(join(source, name), join(target, name));
 }
 
-function assertJsonValue(value, path = 'mcp') {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
-  if (typeof value === 'number' && Number.isFinite(value)) return;
-  if (Array.isArray(value)) {
-    value.forEach((entry, index) => assertJsonValue(entry, `${path}[${index}]`));
-    return;
-  }
-  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
-    for (const [key, entry] of Object.entries(value)) assertJsonValue(entry, `${path}.${key}`);
-    return;
-  }
-  throw new Error(`${path} must contain JSON-serializable values only`);
-}
-
 async function bundleNode(source, output) {
   if (!existsSync(source)) return;
   mkdirSync(dirname(output), { recursive: true });
@@ -86,31 +71,6 @@ async function bundleBrowser(source, output) {
   });
 }
 
-async function generateMcpIndex() {
-  const sourceEntry = join(sourceRoot, 'mcp', 'index.js');
-  if (!existsSync(sourceEntry)) return;
-  const mod = await import(pathToFileURL(sourceEntry).href + `?t=${Date.now()}`);
-  const config = mod.default ?? mod;
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
-    throw new Error('src/mcp/index.js must default-export one MCP config object');
-  }
-  assertJsonValue(config);
-  const transport = config.transport ?? 'stdio';
-  if (transport === 'stdio') {
-    if (!Array.isArray(config.command) || config.command.length === 0 || config.command.some(part => typeof part !== 'string' || !part.trim())) {
-      throw new Error('stdio MCP config requires a non-empty string command array');
-    }
-  } else if (transport === 'streamable-http') {
-    let url;
-    try { url = new URL(config.url); } catch { throw new Error('streamable-http MCP config requires a valid url'); }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('streamable-http MCP url must use http or https');
-  } else {
-    throw new Error(`unsupported MCP transport: ${transport}`);
-  }
-  mkdirSync(join(outputRoot, 'mcp'), { recursive: true });
-  writeFileSync(join(outputRoot, 'mcp', 'index.json'), JSON.stringify({ ...config, transport }, null, 2) + '\n');
-}
-
 async function generateCliCommandIndex() {
   const cliEntry = join(sourceRoot, 'cli', 'index.js');
   if (!existsSync(cliEntry)) return;
@@ -139,16 +99,14 @@ writeFileSync(join(outputRoot, 'package.json'), JSON.stringify({ private: true, 
 
 await Promise.all([
   bundleNode(join(sourceRoot, 'cli', 'index.js'), join(outputRoot, 'cli', 'index.js')),
-  bundleNode(join(sourceRoot, 'mcp', 'server.js'), join(outputRoot, 'mcp', 'server.js')),
   bundleNode(join(sourceRoot, 'service', 'index.js'), join(outputRoot, 'service', 'index.js')),
   bundleNode(join(sourceRoot, 'service', 'server.js'), join(outputRoot, 'service', 'server.js')),
   bundleBrowser(join(sourceRoot, 'dashboard', 'index.js'), join(outputRoot, 'dashboard', 'index.js')),
 ]);
 
-for (const surface of ['cli', 'mcp', 'service', 'dashboard']) {
+for (const surface of ['cli', 'service', 'dashboard', 'commands', 'card-actions']) {
   copyStaticFiles(join(sourceRoot, surface), join(outputRoot, surface));
 }
 copyStaticFiles(join(repoRoot, 'skills'), join(outputRoot, 'skills'));
 await generateCliCommandIndex();
-await generateMcpIndex();
 assertNoSymlinks(outputRoot);

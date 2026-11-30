@@ -1,3 +1,619 @@
-export default function PluginDashboard({ pluginId, api }) {
-  return `Watchman dashboard loaded for ${pluginId}. Service controls are available from the plugin card, and this component can call api.getServiceStatus/startService/stopService/restartService when needed.`;
+const LEVELS = [
+  { value: 'summary', label: '飞书汇总 (0 token)' },
+  { value: 'app', label: '应用内加急' },
+  { value: 'sms', label: '短信加急' },
+  { value: 'phone', label: '电话加急' },
+];
+
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+
+function statusBadge(item) {
+  if (item.terminalState === 'completed') return { text: '已完成', bg: '#16a34a22', color: '#16a34a' };
+  if (item.terminalState === 'needs_you') return { text: '待处理', bg: '#d9770622', color: '#d97706' };
+  if (item.terminalState === 'interrupted') return { text: '异常中断', bg: '#dc262622', color: '#dc2626' };
+  if (item.terminalState === 'closed') return { text: '已关闭', bg: '#64748b22', color: '#64748b' };
+  if (item.isWorking || item.lastTurn === 'working' || item.lastTaskKind === 'working') {
+    return item.isStaleWorking
+      ? { text: '长挂疑似僵尸', bg: '#ea580c22', color: '#ea580c' }
+      : { text: '运行中', bg: '#2563eb22', color: '#2563eb' };
+  }
+  return { text: '空闲', bg: '#64748b22', color: '#64748b' };
+}
+
+function fmtDuration(sec) {
+  if (sec == null || !Number.isFinite(sec)) return '-';
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return `${h}h${m}m`;
+}
+
+export default function WatchmanDashboard({ api }) {
+  const React = api.react;
+  const h = React.createElement;
+  const { useState, useEffect, useCallback } = React;
+
+  const [data, setData] = useState(null);
+  const [configDraft, setConfigDraft] = useState(null);
+  const [tab, setTab] = useState('sessions');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  const callApi = useCallback(async (path, init = {}) => {
+    const res = await api.serviceFetch(path, init);
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    return json;
+  }, [api]);
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    setError('');
+    try {
+      const json = await callApi('/api/state');
+      setData(json);
+      setConfigDraft(prev => prev ?? structuredClone(json.state.config));
+    } catch (err) {
+      setError(`无法连接 Watchman 后台服务：${err.message}（请先在插件管理页启动 Watchman 服务）`);
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [callApi]);
+
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => void load(true), 15000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  const runAction = async (fn, successMsg) => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const json = await fn();
+      if (json?.state) {
+        setData(json);
+        setConfigDraft(structuredClone(json.state.config));
+      }
+      if (successMsg) setMessage(typeof successMsg === 'function' ? successMsg(json) : successMsg);
+    } catch (err) {
+      setError(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cardStyle = {
+    border: '1px solid var(--border-color, rgba(128,128,128,0.25))',
+    borderRadius: 10,
+    padding: 16,
+    marginBottom: 14,
+    background: 'var(--card-bg, rgba(128,128,128,0.04))',
+  };
+
+  const btnStyle = (variant = 'default') => ({
+    padding: '7px 14px',
+    borderRadius: 7,
+    border: variant === 'default' ? '1px solid var(--border-color, rgba(128,128,128,0.35))' : 'none',
+    background: variant === 'primary' ? '#2563eb' : variant === 'danger' ? '#dc2626' : variant === 'success' ? '#16a34a' : 'transparent',
+    color: variant === 'default' ? 'inherit' : '#fff',
+    cursor: busy ? 'not-allowed' : 'pointer',
+    fontSize: 13,
+    fontWeight: 600,
+    opacity: busy ? 0.6 : 1,
+  });
+
+  const inputStyle = {
+    padding: '6px 10px',
+    borderRadius: 6,
+    border: '1px solid var(--border-color, rgba(128,128,128,0.35))',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: 13,
+  };
+
+  if (loading && !data) {
+    return h('div', { style: { padding: 20 } }, '正在加载 Watchman 值守面板…');
+  }
+
+  const state = data?.state;
+  const dutyCtx = data?.dutyCtx;
+  const watchedMap = state?.watched ?? {};
+  const watchedList = Object.values(watchedMap);
+  const sessions = data?.observed?.sessions ?? [];
+  const bots = data?.observed?.bots ?? [];
+  const history = state?.history ?? [];
+
+  const renderBadge = (badge) => h('span', {
+    style: {
+      display: 'inline-block',
+      padding: '2px 8px',
+      borderRadius: 999,
+      fontSize: 12,
+      fontWeight: 600,
+      background: badge.bg,
+      color: badge.color,
+    },
+  }, badge.text);
+
+  return h('div', { style: { maxWidth: 1080, margin: '0 auto', padding: '16px 20px', fontFamily: 'system-ui, sans-serif' } },
+    // Header & Hero Control
+    h('div', { style: { ...cardStyle, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 } },
+      h('div', null,
+        h('div', { style: { fontSize: 19, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 10 } },
+          '🛡️ Watchman 值守哨兵',
+          renderBadge(dutyCtx?.active
+            ? { text: dutyCtx.label, bg: '#16a34a22', color: '#16a34a' }
+            : { text: '待机中', bg: '#64748b22', color: '#64748b' }),
+        ),
+        h('div', { style: { fontSize: 13, opacity: 0.78, marginTop: 6 } },
+          `已打标 ${watchedList.length} 个话题 ｜ 在线 Bot ${bots.length} 个 ｜ 上次轮询：${data?.lastPollAt ? new Date(data.lastPollAt).toLocaleTimeString() : '尚未轮询'}`,
+        ),
+      ),
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+        h('button', {
+          disabled: busy,
+          style: btnStyle(state?.duty?.manualEnabled ? 'danger' : 'success'),
+          onClick: () => runAction(
+            () => callApi('/api/duty', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ enabled: !state?.duty?.manualEnabled, autoSnapshot: true }),
+            }),
+            (res) => res?.state?.duty?.manualEnabled
+              ? `已开启手动值守${res.snapshotAdded ? `（自动快照 ${res.snapshotAdded} 个在跑任务）` : ''}`
+              : '已关闭手动值守',
+          ),
+        }, state?.duty?.manualEnabled ? '关闭手动值守' : '开启手动值守'),
+        h('button', {
+          disabled: busy,
+          style: btnStyle('primary'),
+          onClick: () => runAction(
+            () => callApi('/api/snapshot', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+            (res) => `快照完成：新增 ${res.addedCount} 个任务（跳过僵尸 ${res.skippedStaleCount} 个）`,
+          ),
+        }, '快照当前在跑任务'),
+        h('button', {
+          disabled: busy,
+          style: btnStyle('default'),
+          onClick: () => runAction(() => callApi('/api/state'), '已刷新'),
+        }, '刷新'),
+        h('button', {
+          disabled: busy,
+          style: btnStyle('default'),
+          onClick: () => runAction(
+            () => callApi('/api/test-notify', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ level: 'summary' }),
+            }),
+            (res) => res.ok ? '已发送测试汇总消息（请查收飞书）' : `测试发送失败：${res.result?.error || '未知错误'}`,
+          ),
+        }, '测发汇总'),
+      ),
+    ),
+
+    error ? h('div', { style: { ...cardStyle, borderColor: '#dc2626', color: '#dc2626' } }, error) : null,
+    message ? h('div', { style: { ...cardStyle, borderColor: '#16a34a', color: '#16a34a' } }, message) : null,
+
+    // Tabs
+    h('div', { style: { display: 'flex', gap: 8, marginBottom: 14 } },
+      [
+        ['sessions', `话题打标 (${watchedList.length}/${sessions.length})`],
+        ['rules', '触发规则与定时窗口'],
+        ['history', `提醒记录 (${history.length})`],
+      ].map(([id, label]) => h('button', {
+        key: id,
+        style: btnStyle(tab === id ? 'primary' : 'default'),
+        onClick: () => setTab(id),
+      }, label)),
+    ),
+
+    // Tab 1: Sessions & Watchlist
+    tab === 'sessions' ? h('div', null,
+      h('div', { style: cardStyle },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 } },
+          h('strong', null, `已打标值守清单（${watchedList.length}）`),
+          h('button', {
+            disabled: busy,
+            style: btnStyle('default'),
+            onClick: () => runAction(
+              () => callApi('/api/watch', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'clear_done' }),
+              }),
+              '已清理已结束的话题',
+            ),
+          }, '清理已结束'),
+        ),
+        watchedList.length === 0
+          ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '暂无已打标话题。可在下方活跃会话列表一键勾选，或在飞书话题里直接发 /watch。')
+          : h('div', { style: { display: 'grid', gap: 8 } },
+            watchedList.map(item => h('div', {
+              key: item.topicKey,
+              style: {
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
+                padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
+              },
+            },
+              h('div', { style: { minWidth: 0 } },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                  renderBadge(statusBadge(item)),
+                  item.priority === 'high' ? renderBadge({ text: '🔥 高优', bg: '#ef444422', color: '#ef4444' }) : null,
+                  h('span', { style: { fontSize: 12, opacity: 0.75 } }, item.botName || item.larkAppId || 'bot'),
+                  item.feishuThreadLink
+                    ? h('a', { href: item.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, item.title)
+                    : h('span', { style: { fontWeight: 600 } }, item.title),
+                ),
+                item.terminalDetail
+                  ? h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } }, item.terminalDetail)
+                  : null,
+              ),
+              h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                h('button', {
+                  disabled: busy,
+                  style: btnStyle('default'),
+                  onClick: () => runAction(
+                    () => callApi('/api/watch', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({
+                        action: 'priority',
+                        topicKey: item.topicKey,
+                        priority: item.priority === 'high' ? 'normal' : 'high',
+                      }),
+                    }),
+                    '已切换优先级',
+                  ),
+                }, item.priority === 'high' ? '降为普通' : '设为高优'),
+                h('button', {
+                  disabled: busy,
+                  style: btnStyle('default'),
+                  onClick: () => runAction(
+                    () => callApi('/api/watch', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ action: 'remove', topicKey: item.topicKey }),
+                    }),
+                    '已取消打标',
+                  ),
+                }, '取消打标'),
+              ),
+            )),
+          ),
+      ),
+
+      h('div', { style: cardStyle },
+        h('div', { style: { marginBottom: 10 } },
+          h('strong', null, `本机实时活跃会话（${sessions.length}）`),
+        ),
+        sessions.length === 0
+          ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '当前没有检测到活跃会话。')
+          : h('div', { style: { display: 'grid', gap: 8 } },
+            sessions.map(s => {
+              const watched = Boolean(watchedMap[s.topicKey]);
+              return h('div', {
+                key: s.topicKey,
+                style: {
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
+                  padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
+                },
+              },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                    renderBadge(statusBadge(s)),
+                    h('span', { style: { fontSize: 12, opacity: 0.75 } }, `${s.botName} · ${s.cliId} · 耗时 ${fmtDuration(s.elapsedSeconds)}`),
+                    s.feishuThreadLink
+                      ? h('a', { href: s.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, s.title)
+                      : h('span', { style: { fontWeight: 600 } }, s.title),
+                  ),
+                ),
+                h('button', {
+                  disabled: busy,
+                  style: btnStyle(watched ? 'default' : 'primary'),
+                  onClick: () => runAction(
+                    () => callApi('/api/watch', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify(watched
+                        ? { action: 'remove', topicKey: s.topicKey }
+                        : { action: 'add', sessionId: s.sessionId, topicKey: s.topicKey }),
+                    }),
+                    watched ? '已取消打标' : '已加入值守清单',
+                  ),
+                }, watched ? '已打标 ✓' : '打标值守'),
+              );
+            }),
+          ),
+      ),
+    ) : null,
+
+    // Tab 2: Config & Scheduled Windows
+    tab === 'rules' && configDraft ? h('div', null,
+      h('div', { style: cardStyle },
+        h('strong', { style: { display: 'block', marginBottom: 12 } }, '核心触发与防骚扰配置'),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 } },
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '执行通知的 Bot App ID',
+            h('input', {
+              style: inputStyle,
+              value: configDraft.notifyBotAppId || '',
+              placeholder: 'cli_xxx（留空将在首次指令自动学习）',
+              onChange: e => setConfigDraft({ ...configDraft, notifyBotAppId: e.target.value }),
+            }),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '接收提醒的用户 open_id',
+            h('input', {
+              style: inputStyle,
+              value: configDraft.notifyUserOpenId || '',
+              placeholder: 'ou_xxx（留空将在首次指令自动学习）',
+              onChange: e => setConfigDraft({ ...configDraft, notifyUserOpenId: e.target.value }),
+            }),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '手动值守默认提醒级别',
+            h('select', {
+              style: inputStyle,
+              value: configDraft.manualLevel,
+              onChange: e => setConfigDraft({ ...configDraft, manualLevel: e.target.value }),
+            }, LEVELS.map(l => h('option', { key: l.value, value: l.value }, l.label))),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '触发模式',
+            h('select', {
+              style: inputStyle,
+              value: configDraft.triggerMode,
+              onChange: e => setConfigDraft({ ...configDraft, triggerMode: e.target.value }),
+            },
+              h('option', { value: 'all_done' }, '打标任务全部完成时提醒'),
+              h('option', { value: 'batch_n' }, '累计满 N 个完成时提醒'),
+            ),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '批量阈值 N',
+            h('input', {
+              type: 'number', min: 1, max: 50, style: inputStyle,
+              value: configDraft.batchThreshold,
+              onChange: e => setConfigDraft({ ...configDraft, batchThreshold: Number(e.target.value) }),
+            }),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '响铃短消息自动撤回秒数（防 ⚡ 残留，0=不撤回）',
+            h('input', {
+              type: 'number', min: 0, max: 300, style: inputStyle,
+              value: configDraft.autoRecallBuzzSec,
+              onChange: e => setConfigDraft({ ...configDraft, autoRecallBuzzSec: Number(e.target.value) }),
+            }),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '手动值守兜底截止时间 (HH:MM，空=不限)',
+            h('input', {
+              style: inputStyle,
+              value: configDraft.deadlineTime || '',
+              placeholder: '08:00',
+              onChange: e => setConfigDraft({ ...configDraft, deadlineTime: e.target.value }),
+            }),
+          ),
+          h('label', { style: { display: 'grid', gap: 4, fontSize: 13 } },
+            '僵尸会话过滤阈值（小时）',
+            h('input', {
+              type: 'number', min: 1, max: 72, style: inputStyle,
+              value: configDraft.staleWorkingHours,
+              onChange: e => setConfigDraft({ ...configDraft, staleWorkingHours: Number(e.target.value) }),
+            }),
+          ),
+        ),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 14, fontSize: 13 } },
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(configDraft.alertOnNeedsYou),
+              onChange: e => setConfigDraft({ ...configDraft, alertOnNeedsYou: e.target.checked }),
+            }),
+            '遇到 needs_you / 中断时提前提醒',
+          ),
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(configDraft.autoDisableAfterAlert),
+              onChange: e => setConfigDraft({ ...configDraft, autoDisableAfterAlert: e.target.checked }),
+            }),
+            '手动值守触发 1 次后自动关闭',
+          ),
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(configDraft.autoSnapshotOnEmptyWatch),
+              onChange: e => setConfigDraft({ ...configDraft, autoSnapshotOnEmptyWatch: e.target.checked }),
+            }),
+            '无打标时开启值守自动快照当前在跑任务',
+          ),
+        ),
+      ),
+
+      h('div', { style: cardStyle },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 } },
+          h('strong', null, '固定时段值守排班'),
+          h('button', {
+            style: btnStyle('default'),
+            onClick: () => setConfigDraft({
+              ...configDraft,
+              schedules: [
+                ...(configDraft.schedules ?? []),
+                {
+                  id: `win-${Date.now().toString(36)}`,
+                  name: '新值守时段',
+                  enabled: true,
+                  days: [1, 2, 3, 4, 5],
+                  start: '18:30',
+                  end: '22:00',
+                  level: 'app',
+                  autoSnapshot: false,
+                  maxAlerts: 1,
+                },
+              ],
+            }),
+          }, '+ 添加时段'),
+        ),
+        (configDraft.schedules ?? []).map((sched, idx) => h('div', {
+          key: sched.id,
+          style: {
+            padding: 12, borderRadius: 8, marginBottom: 10,
+            border: '1px solid var(--border-color, rgba(128,128,128,0.22))',
+            display: 'grid', gap: 10,
+          },
+        },
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(sched.enabled),
+              onChange: e => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, enabled: e.target.checked };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }),
+            h('input', {
+              style: { ...inputStyle, width: 140 },
+              value: sched.name,
+              onChange: e => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, name: e.target.value };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }),
+            h('input', {
+              style: { ...inputStyle, width: 82 },
+              value: sched.start,
+              onChange: e => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, start: e.target.value };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }),
+            h('span', null, '→'),
+            h('input', {
+              style: { ...inputStyle, width: 82 },
+              value: sched.end,
+              onChange: e => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, end: e.target.value };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }),
+            h('select', {
+              style: inputStyle,
+              value: sched.level,
+              onChange: e => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, level: e.target.value };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }, LEVELS.map(l => h('option', { key: l.value, value: l.value }, l.label))),
+            h('label', { style: { fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 } },
+              '上限',
+              h('input', {
+                type: 'number', min: 1, max: 10,
+                style: { ...inputStyle, width: 56 },
+                value: sched.maxAlerts ?? 1,
+                onChange: e => {
+                  const next = [...configDraft.schedules];
+                  next[idx] = { ...sched, maxAlerts: Number(e.target.value) };
+                  setConfigDraft({ ...configDraft, schedules: next });
+                },
+              }),
+            ),
+            h('label', { style: { fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(sched.autoSnapshot),
+                onChange: e => {
+                  const next = [...configDraft.schedules];
+                  next[idx] = { ...sched, autoSnapshot: e.target.checked };
+                  setConfigDraft({ ...configDraft, schedules: next });
+                },
+              }),
+              '自动快照',
+            ),
+            h('button', {
+              style: btnStyle('default'),
+              onClick: () => setConfigDraft({
+                ...configDraft,
+                schedules: configDraft.schedules.filter((_, i) => i !== idx),
+              }),
+            }, '删除'),
+          ),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 12 } },
+            WEEKDAYS.map((dayLabel, dayNum) => {
+              const active = (sched.days ?? []).includes(dayNum);
+              return h('button', {
+                key: dayNum,
+                type: 'button',
+                style: {
+                  padding: '3px 8px',
+                  borderRadius: 5,
+                  border: '1px solid var(--border-color, rgba(128,128,128,0.35))',
+                  background: active ? '#2563eb' : 'transparent',
+                  color: active ? '#fff' : 'inherit',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+                onClick: () => {
+                  const set = new Set(sched.days ?? []);
+                  if (set.has(dayNum)) set.delete(dayNum); else set.add(dayNum);
+                  const next = [...configDraft.schedules];
+                  next[idx] = { ...sched, days: [...set].sort((a, b) => a - b) };
+                  setConfigDraft({ ...configDraft, schedules: next });
+                },
+              }, `周${dayLabel}`);
+            }),
+          ),
+        )),
+        h('button', {
+          disabled: busy,
+          style: btnStyle('primary'),
+          onClick: () => runAction(
+            () => callApi('/api/config', {
+              method: 'PUT',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(configDraft),
+            }),
+            '配置已保存并立即生效',
+          ),
+        }, '保存全部配置'),
+      ),
+    ) : null,
+
+    // Tab 3: History
+    tab === 'history' ? h('div', { style: cardStyle },
+      h('strong', { style: { display: 'block', marginBottom: 10 } }, '最近触发与提醒记录'),
+      history.length === 0
+        ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '暂无触发记录。')
+        : h('div', { style: { display: 'grid', gap: 8 } },
+          history.map(entry => h('div', {
+            key: entry.id,
+            style: {
+              padding: '10px 12px', borderRadius: 8,
+              border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
+              fontSize: 13,
+            },
+          },
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+              renderBadge(entry.ok
+                ? { text: '已送达', bg: '#16a34a22', color: '#16a34a' }
+                : { text: '失败', bg: '#dc262622', color: '#dc2626' }),
+              h('strong', null, `${entry.reason} · ${entry.level} · ${entry.itemCount} 项`),
+              h('span', { style: { opacity: 0.7, fontSize: 12 } }, `${new Date(entry.at).toLocaleString()} (${entry.method})`),
+            ),
+            entry.error ? h('div', { style: { color: '#dc2626', fontSize: 12, marginTop: 4 } }, entry.error) : null,
+          )),
+        ),
+    ) : null,
+  );
 }

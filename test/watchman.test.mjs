@@ -1,0 +1,304 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createDefaultState, loadState, saveState } from '../src/core/store.js';
+import { normalizeObservedPayload } from '../src/core/observe.js';
+import {
+  evaluateTick,
+  isScheduleWindowActive,
+  resolveActiveDuty,
+  snapshotWorkingSessions,
+  upsertWatchedTopic,
+} from '../src/core/evaluator.js';
+import { buildControlCard, buildWatchMarkedCard } from '../src/core/cards.js';
+import { formatBuzzShortText, formatSummaryText } from '../src/core/notifier.js';
+
+const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+
+function findDisallowedCardFields(node, allowedPrefix = 'watchman:') {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const err = findDisallowedCardFields(item, allowedPrefix);
+      if (err) return err;
+    }
+    return null;
+  }
+  if (!node || typeof node !== 'object') return null;
+  if (node.value && typeof node.value === 'object') {
+    if ('key' in node.value || 'root_id' in node.value) return 'reserved_key_or_root_id';
+    if (typeof node.value.action === 'string' && !node.value.action.startsWith(allowedPrefix)) {
+      return `disallowed_action:${node.value.action}`;
+    }
+  }
+  for (const child of Object.values(node)) {
+    const err = findDisallowedCardFields(child, allowedPrefix);
+    if (err) return err;
+  }
+  return null;
+}
+
+test('store saves and loads atomically with defaults', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'watchman-store-'));
+  try {
+    const path = join(dir, 'watchman-state.json');
+    const st = createDefaultState();
+    st.config.batchThreshold = 3;
+    st.duty.manualEnabled = true;
+    saveState(st, path);
+    const loaded = loadState(path);
+    assert.equal(loaded.config.batchThreshold, 3);
+    assert.equal(loaded.duty.manualEnabled, true);
+    assert.equal(loaded.config.schedules.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isScheduleWindowActive handles daytime and overnight windows accurately', () => {
+  const night = { id: 'n', enabled: true, days: [1], start: '23:30', end: '08:00', level: 'phone' };
+  // Monday 23:45 local -> active
+  const monLate = new Date(2026, 10, 30, 23, 45).getTime(); // 2026-11-30 is Monday
+  assert.ok(isScheduleWindowActive(night, monLate));
+  // Tuesday 02:15 local -> active (carried over from Monday's overnight window)
+  const tueEarly = new Date(2026, 11, 1, 2, 15).getTime();
+  assert.equal(isScheduleWindowActive(night, tueEarly)?.windowKey, 'n:2026-11-30');
+  // Tuesday 09:00 local -> inactive
+  const tueMorning = new Date(2026, 11, 1, 9, 0).getTime();
+  assert.equal(isScheduleWindowActive(night, tueMorning), null);
+  // Wednesday 02:15 local -> inactive (Tuesday not in days)
+  const wedEarly = new Date(2026, 11, 2, 2, 15).getTime();
+  assert.equal(isScheduleWindowActive(night, wedEarly), null);
+});
+
+test('snapshotWorkingSessions skips stale working sessions (>6h)', () => {
+  const now = Date.now();
+  const payload = {
+    observedAt: now,
+    daemons: [
+      {
+        larkAppId: 'cli_bot1',
+        probe: { status: 'ok' },
+        sessions: [
+          {
+            identity: { sessionId: 'fresh-1', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_1' },
+            turn: 'working',
+            liveness: 'alive',
+            lastActivityAt: now - 5 * 60 * 1000,
+            executionActivity: { elapsedSeconds: 300 },
+            task: { kind: 'working', busySinceAt: now - 300 * 1000 },
+          },
+          {
+            identity: { sessionId: 'zombie-1', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_2' },
+            turn: 'working',
+            liveness: 'alive',
+            lastActivityAt: now - 10 * 3600 * 1000,
+            executionActivity: { elapsedSeconds: 10 * 3600 },
+            task: { kind: 'working', busySinceAt: now - 10 * 3600 * 1000 },
+          },
+        ],
+      },
+    ],
+  };
+
+  const normalized = normalizeObservedPayload(payload, { nowMs: now, staleWorkingHours: 6 });
+  const state = createDefaultState();
+  const snap = snapshotWorkingSessions(state, normalized.sessions, { nowMs: now });
+  assert.equal(snap.added.length, 1);
+  assert.equal(snap.added[0].sessionId, 'fresh-1');
+  assert.equal(snap.skippedStale.length, 1);
+  assert.equal(snap.skippedStale[0].sessionId, 'zombie-1');
+});
+
+test('evaluateTick enforces debounce, all_done, batch_n, and needs_you early alerts', () => {
+  const state = createDefaultState();
+  state.config.debouncePolls = 2;
+  state.duty.manualEnabled = true;
+
+  upsertWatchedTopic(state, { sessionId: 's1', chatId: 'oc_1', rootMessageId: 'om_1', larkAppId: 'cli_1', botName: '1300 GS', title: 'Task 1', isWorking: true });
+  upsertWatchedTopic(state, { sessionId: 's2', chatId: 'oc_1', rootMessageId: 'om_2', larkAppId: 'cli_1', botName: '1300 GS', title: 'Task 2', isWorking: true });
+
+  const obs = (s1State, s2State) => [
+    { topicKey: 'oc_1:om_1', sessionId: 's1', chatId: 'oc_1', rootMessageId: 'om_1', larkAppId: 'cli_1', botName: '1300 GS', isWorking: s1State === 'working', turn: s1State, taskKind: s1State, title: 'Task 1' },
+    { topicKey: 'oc_1:om_2', sessionId: 's2', chatId: 'oc_1', rootMessageId: 'om_2', larkAppId: 'cli_1', botName: '1300 GS', isWorking: s2State === 'working', turn: s2State, taskKind: s2State, title: 'Task 2' },
+  ];
+
+  // Poll 1: s1 idle (streak=1 < debounce=2), s2 still working -> no alert
+  let res = evaluateTick(state, obs('idle', 'working'));
+  assert.equal(res.shouldAlert, false);
+
+  // Poll 2: s1 idle (streak=2 -> completed), s2 still working -> still waiting under all_done
+  res = evaluateTick(state, obs('idle', 'working'));
+  assert.equal(res.shouldAlert, false);
+  assert.equal(state.watched['oc_1:om_1'].terminalState, 'completed');
+
+  // Poll 3: s2 enters needs_you -> immediate early alert!
+  res = evaluateTick(state, [
+    { topicKey: 'oc_1:om_1', sessionId: 's1', chatId: 'oc_1', rootMessageId: 'om_1', larkAppId: 'cli_1', botName: '1300 GS', isWorking: false, turn: 'idle', taskKind: 'idle', title: 'Task 1' },
+    { topicKey: 'oc_1:om_2', sessionId: 's2', chatId: 'oc_1', rootMessageId: 'om_2', larkAppId: 'cli_1', botName: '1300 GS', isWorking: false, turn: 'idle', taskKind: 'needs_you', taskDetail: '需要确认 prod 审批', title: 'Task 2' },
+  ]);
+  assert.equal(res.shouldAlert, true);
+  assert.equal(res.reason, 'needs_you_early');
+  assert.equal(res.itemsToNotify.length, 2);
+
+  // Formatting sanity
+  const summary = formatSummaryText({
+    reason: res.reason,
+    level: 'phone',
+    itemsToNotify: res.itemsToNotify,
+    allTracked: res.allTracked,
+    dutyCtx: resolveActiveDuty(state),
+  });
+  assert.match(summary, /Task 1/);
+  assert.match(summary, /Task 2/);
+  assert.match(formatBuzzShortText({ reason: res.reason, itemsToNotify: res.itemsToNotify, allTracked: res.allTracked }), /2\/2/);
+});
+
+test('Feishu cards pass callback policy without disallowed fields', () => {
+  const state = createDefaultState();
+  const item = upsertWatchedTopic(state, {
+    chatId: 'oc_1',
+    rootMessageId: 'om_1',
+    larkAppId: 'cli_1',
+    botName: '1300 GS',
+    title: '重要发布任务',
+    priority: 'high',
+  });
+  const controlCard = buildControlCard(state);
+  const markedCard = buildWatchMarkedCard(state, item);
+  assert.equal(controlCard.schema, '2.0');
+  assert.equal(findDisallowedCardFields(controlCard), null);
+  assert.equal(findDisallowedCardFields(markedCard), null);
+});
+
+test('HTTP service enforces auth and handles /watch, /watchman, /close, and card actions', async () => {
+  const pluginHome = mkdtempSync(join(tmpdir(), 'watchman-svc-'));
+  const port = 19360 + Math.floor(Math.random() * 500);
+  const token = 'test-secret-token-123';
+  const child = spawn(process.execPath, [join(repoRoot, 'dist', 'service', 'server.js')], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      BOTMUX_PLUGIN_HOME: pluginHome,
+      BOTMUX_PLUGIN_CARD_ACTION_TOKEN: token,
+      BOTMUX_BIN: '/bin/false',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    // Wait for /health
+    let healthy = false;
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/health`);
+        if (res.ok) {
+          healthy = true;
+          break;
+        }
+      } catch {
+        // retry
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(healthy, true, 'watchman service did not become healthy');
+
+    // Unauthorized request rejected
+    const unauth = await fetch(`http://127.0.0.1:${port}/api/state`);
+    assert.equal(unauth.status, 401);
+
+    const headers = {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    };
+
+    // /watch slash command marks current topic
+    const watchRes = await fetch(`http://127.0.0.1:${port}/botmux/commands/v1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        schemaVersion: 1,
+        eventId: 'evt-1',
+        larkAppId: 'cli_test',
+        command: '/watch',
+        args: 'high',
+        chat: { chatId: 'oc_chat1', chatType: 'group', anchor: 'om_root1' },
+        sender: { openId: 'ou_user1', unionId: null },
+        privileges: { canOperate: true, canTalk: true },
+        locale: 'zh',
+      }),
+    });
+    assert.equal(watchRes.status, 200);
+    const watchJson = await watchRes.json();
+    assert.equal(watchJson.schemaVersion, 1);
+    assert.equal(watchJson.reply?.card?.schema, '2.0');
+
+    // Non-operator card action rejected fail-closed
+    const deniedCard = await fetch(`http://127.0.0.1:${port}/botmux/card-actions/v1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        schemaVersion: 1,
+        eventId: 'evt-card-deny',
+        larkAppId: 'cli_test',
+        operator: { open_id: 'ou_other' },
+        context: {},
+        actionName: 'watchman:toggle_duty',
+        action: { name: null, value: { action: 'watchman:toggle_duty', target: 'on' }, option: null, formValue: {} },
+        privileges: { canOperate: false, canTalk: true },
+      }),
+    });
+    const deniedJson = await deniedCard.json();
+    assert.equal(deniedJson.ack?.toast?.type, 'error');
+
+    // Operator toggles duty on via card action
+    const toggleRes = await fetch(`http://127.0.0.1:${port}/botmux/card-actions/v1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        schemaVersion: 1,
+        eventId: 'evt-card-on',
+        larkAppId: 'cli_test',
+        operator: { open_id: 'ou_user1' },
+        context: {},
+        actionName: 'watchman:toggle_duty',
+        action: { name: null, value: { action: 'watchman:toggle_duty', target: 'on' }, option: null, formValue: {} },
+        privileges: { canOperate: true, canTalk: true },
+      }),
+    });
+    const toggleJson = await toggleRes.json();
+    assert.equal(toggleJson.ack?.toast?.type, 'success');
+    assert.equal(toggleJson.ack?.card?.schema, '2.0');
+
+    // /close afterClose hook removes watched topic silently
+    const closeRes = await fetch(`http://127.0.0.1:${port}/botmux/commands/v1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        schemaVersion: 1,
+        eventId: 'evt-close',
+        larkAppId: 'cli_test',
+        command: '/close',
+        args: '',
+        chat: { chatId: 'oc_chat1', chatType: 'group', anchor: 'om_root1' },
+        sender: { openId: 'ou_user1', unionId: null },
+        privileges: { canOperate: true, canTalk: true },
+        locale: 'zh',
+      }),
+    });
+    assert.equal(closeRes.status, 200);
+    const stateRes = await fetch(`http://127.0.0.1:${port}/api/state?refresh=0`, { headers });
+    const stateJson = await stateRes.json();
+    assert.equal(Object.keys(stateJson.state.watched).length, 0);
+    assert.equal(stateJson.state.duty.manualEnabled, true);
+    assert.equal(stateJson.state.config.notifyBotAppId, 'cli_test');
+    assert.equal(stateJson.state.config.notifyUserOpenId, 'ou_user1');
+  } finally {
+    child.kill('SIGTERM');
+    rmSync(pluginHome, { recursive: true, force: true });
+  }
+});

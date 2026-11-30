@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/commands/v1",
+  "afterClose": true,
+  "commands": [
+    {
+      "name": "/watch",
+      "description": "标记当前话题为重点值守任务（可选参数: high）"
+    },
+    {
+      "name": "/unwatch",
+      "description": "取消当前话题的值守标记"
+    },
+    {
+      "name": "/watchman",
+      "description": "打开 Watchman 值守控制卡，或快捷执行 on/off/status/snap"
+    }
+  ]
+}

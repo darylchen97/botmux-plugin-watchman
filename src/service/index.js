@@ -1,7 +1,7 @@
 const port = Number(process.env.BOTMUX_PLUGIN_WATCHMAN_PORT ?? 9360);
 
 export default {
-  mode: 'manual',
+  mode: 'auto',
   port,
   pm2: {
     script: './service/server.js',
@@ -17,4 +17,3 @@ export default {
     };
   },
 };
-

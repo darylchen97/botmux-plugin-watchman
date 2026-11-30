@@ -1,12 +1,13 @@
 {
   "name": "@botmux-ai/plugin-watchman",
   "version": "0.1.0",
-  "description": "Botmux plugin: Watchman.",
+  "description": "Botmux plugin: Watchman (值守哨兵) — tag important topics, watch across manual & scheduled windows at zero token cost, and deliver tiered Feishu summary / urgent alerts.",
   "type": "module",
   "scripts": {
     "build": "node ./scripts/build.mjs",
     "validate": "node ./scripts/validate.mjs",
-    "test": "npm run build && npm run validate",
+    "test:unit": "node --test test/*.test.mjs",
+    "test": "npm run build && npm run validate && npm run test:unit",
     "prepublishOnly": "npm test"
   },
   "devDependencies": {
@@ -21,14 +22,18 @@
   },
   "license": "MIT",
   "keywords": [
-    "botmux-plugin"
+    "botmux-plugin",
+    "watchman",
+    "monitoring",
+    "alerts"
   ],
   "botmux": {
     "schemaVersion": 1,
-    "service": {
-      "mode": "manual"
-    },
     "id": "watchman",
-    "displayName": "Watchman"
+    "displayName": "Watchman 值守哨兵",
+    "audience": "给重要话题打标，支持白天/夜间手动与固定时段值守，零 token 后台轮询并在达标时分级提醒（汇总/应用内/短信/电话加急）",
+    "service": {
+      "mode": "auto"
+    }
   }
 }

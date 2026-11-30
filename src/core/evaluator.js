@@ -1,0 +1,410 @@
+import { makeTopicKey } from './store.js';
+
+function parseHHMM(hhmm) {
+  if (typeof hhmm !== 'string') return null;
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function localDateKey(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function computeNextDeadlineIso(deadlineHHMM, nowMs = Date.now()) {
+  const targetMins = parseHHMM(deadlineHHMM);
+  if (targetMins === null) return null;
+  const now = new Date(nowMs);
+  const currentMins = now.getHours() * 60 + now.getMinutes();
+  const target = new Date(nowMs);
+  target.setHours(Math.floor(targetMins / 60), targetMins % 60, 0, 0);
+  if (targetMins <= currentMins) {
+    target.setDate(target.getDate() + 1);
+  }
+  return target.toISOString();
+}
+
+export function isScheduleWindowActive(schedule, nowMs = Date.now()) {
+  if (!schedule?.enabled) return null;
+  const startMins = parseHHMM(schedule.start);
+  const endMins = parseHHMM(schedule.end);
+  if (startMins === null || endMins === null || startMins === endMins) return null;
+
+  const now = new Date(nowMs);
+  const day = now.getDay();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const days = Array.isArray(schedule.days) ? schedule.days : [0, 1, 2, 3, 4, 5, 6];
+
+  if (startMins < endMins) {
+    if (!days.includes(day)) return null;
+    if (nowMins >= startMins && nowMins < endMins) {
+      return {
+        windowKey: `${schedule.id}:${localDateKey(now)}`,
+        schedule,
+      };
+    }
+    return null;
+  }
+
+  // Overnight window (e.g., 23:30 -> 08:00)
+  if (nowMins >= startMins) {
+    if (!days.includes(day)) return null;
+    return {
+      windowKey: `${schedule.id}:${localDateKey(now)}`,
+      schedule,
+    };
+  }
+  if (nowMins < endMins) {
+    const yesterday = new Date(nowMs - 24 * 3600 * 1000);
+    if (!days.includes(yesterday.getDay())) return null;
+    return {
+      windowKey: `${schedule.id}:${localDateKey(yesterday)}`,
+      schedule,
+    };
+  }
+  return null;
+}
+
+export function resolveActiveDuty(state, nowMs = Date.now()) {
+  const { config, duty } = state;
+
+  if (duty.manualEnabled) {
+    const deadlineMs = duty.manualDeadlineAt ? Date.parse(duty.manualDeadlineAt) : NaN;
+    const deadlineReached = Number.isFinite(deadlineMs) && nowMs >= deadlineMs;
+    return {
+      active: true,
+      source: 'manual',
+      label: '手动值守中',
+      windowKey: 'manual',
+      level: config.manualLevel || 'phone',
+      maxAlerts: config.autoDisableAfterAlert ? 1 : config.maxAlertsPerWindow,
+      alertsSent: duty.manualAlertsSent ?? 0,
+      autoDisableAfterAlert: Boolean(config.autoDisableAfterAlert),
+      autoSnapshot: false,
+      deadlineReached,
+    };
+  }
+
+  for (const sched of config.schedules ?? []) {
+    const match = isScheduleWindowActive(sched, nowMs);
+    if (match) {
+      return {
+        active: true,
+        source: 'schedule',
+        label: `定时窗口: ${sched.name} (${sched.start}-${sched.end})`,
+        windowKey: match.windowKey,
+        scheduleId: sched.id,
+        level: sched.level || 'phone',
+        maxAlerts: sched.maxAlerts ?? config.maxAlertsPerWindow,
+        alertsSent: duty.windowAlerts?.[match.windowKey] ?? 0,
+        autoDisableAfterAlert: false,
+        autoSnapshot: Boolean(sched.autoSnapshot),
+        deadlineReached: false,
+      };
+    }
+  }
+
+  return {
+    active: false,
+    source: 'idle',
+    label: '待机（未开启值守）',
+    windowKey: null,
+    level: config.manualLevel || 'phone',
+    maxAlerts: config.maxAlertsPerWindow,
+    alertsSent: 0,
+    autoDisableAfterAlert: Boolean(config.autoDisableAfterAlert),
+    autoSnapshot: false,
+    deadlineReached: false,
+  };
+}
+
+export function isBotAllowed(larkAppId, config) {
+  if (!Array.isArray(config?.monitoredBots) || config.monitoredBots.length === 0) return true;
+  return config.monitoredBots.includes(larkAppId);
+}
+
+export function findObservedSession(watchedItem, observedSessions) {
+  if (!Array.isArray(observedSessions)) return null;
+  if (watchedItem.sessionId) {
+    const byId = observedSessions.find(s => s.sessionId === watchedItem.sessionId);
+    if (byId) return byId;
+  }
+  if (watchedItem.chatId && watchedItem.rootMessageId) {
+    const byTopic = observedSessions.find(
+      s => s.chatId === watchedItem.chatId && s.rootMessageId === watchedItem.rootMessageId,
+    );
+    if (byTopic) return byTopic;
+  }
+  return null;
+}
+
+export function classifyTerminalState(session) {
+  if (!session) return null;
+  if (session.closed || session.liveness === 'closed' || session.taskKind === 'closed') {
+    return { state: 'closed', detail: '会话已关闭' };
+  }
+  if (session.taskKind === 'needs_you') {
+    const reason = session.taskReason || 'needs_you';
+    const detail = session.taskDetail || `需要人工处理 (${reason})`;
+    return { state: 'needs_you', detail };
+  }
+  if (session.turn === 'interrupted' || session.turn === 'stalled' || session.turn === 'limited') {
+    return { state: 'interrupted', detail: session.taskDetail || `会话状态: ${session.turn}` };
+  }
+  if (!session.isWorking && (session.turn === 'idle' || session.taskKind === 'delivered' || session.taskKind === 'idle' || session.taskKind === 'unfinished')) {
+    return {
+      state: 'completed',
+      detail: session.taskSummary || (session.taskKind === 'unfinished' ? '已停止运行（仍有未完成 TODO）' : '已进入空闲/完成态'),
+    };
+  }
+  return null;
+}
+
+export function snapshotWorkingSessions(state, observedSessions, options = {}) {
+  const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
+  const added = [];
+  const skippedStale = [];
+  const excludeTopicKeys = new Set(options.excludeTopicKeys ?? []);
+
+  for (const s of observedSessions) {
+    if (!isBotAllowed(s.larkAppId, state.config)) continue;
+    if (!s.isWorking) continue;
+    if (excludeTopicKeys.has(s.topicKey)) continue;
+    if (s.isStaleWorking) {
+      skippedStale.push(s);
+      continue;
+    }
+    if (state.watched[s.topicKey]) continue;
+
+    const entry = {
+      topicKey: s.topicKey,
+      sessionId: s.sessionId,
+      larkAppId: s.larkAppId,
+      botName: s.botName,
+      chatId: s.chatId,
+      rootMessageId: s.rootMessageId,
+      threadId: s.threadId,
+      feishuThreadLink: s.feishuThreadLink,
+      title: s.title,
+      priority: 'normal',
+      addedAt: nowIso,
+      addedBy: options.addedBy ?? 'snapshot',
+      source: options.source ?? 'snapshot',
+      everSeenWorking: true,
+      lastTurn: s.turn,
+      lastTaskKind: s.taskKind,
+      nonWorkingStreak: 0,
+      terminalState: null,
+      terminalAt: null,
+      terminalDetail: null,
+      notifiedAt: null,
+    };
+    state.watched[s.topicKey] = entry;
+    added.push(entry);
+  }
+
+  return { added, skippedStale };
+}
+
+export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
+  const dutyCtx = resolveActiveDuty(state, nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const debounce = Math.max(1, state.config.debouncePolls ?? 2);
+
+  // If a scheduled window with autoSnapshot just became active and has no watched items yet
+  if (
+    dutyCtx.active
+    && dutyCtx.source === 'schedule'
+    && dutyCtx.autoSnapshot
+    && !state.duty.windowSnapshots?.[dutyCtx.windowKey]
+  ) {
+    state.duty.windowSnapshots[dutyCtx.windowKey] = nowIso;
+    if (Object.keys(state.watched).length === 0) {
+      snapshotWorkingSessions(state, observedSessions, {
+        nowMs,
+        source: 'schedule-snapshot',
+        addedBy: dutyCtx.scheduleId,
+      });
+    }
+  }
+
+  const watchedEntries = Object.values(state.watched);
+
+  // Always update tracked metadata/transitions so UI & /watchman status stay fresh
+  for (const item of watchedEntries) {
+    const live = findObservedSession(item, observedSessions);
+    if (live) {
+      item.sessionId = live.sessionId || item.sessionId;
+      item.larkAppId = live.larkAppId || item.larkAppId;
+      item.botName = live.botName || item.botName;
+      item.threadId = live.threadId || item.threadId;
+      item.feishuThreadLink = live.feishuThreadLink || item.feishuThreadLink;
+      if (live.title && (!item.title || item.title.startsWith('话题 '))) {
+        item.title = live.title;
+      }
+      item.lastTurn = live.turn;
+      item.lastTaskKind = live.taskKind;
+
+      if (live.isWorking) {
+        item.everSeenWorking = true;
+        item.nonWorkingStreak = 0;
+        // If a previously completed topic started a new turn, track it again!
+        if (item.terminalState) {
+          item.terminalState = null;
+          item.terminalAt = null;
+          item.terminalDetail = null;
+          item.notifiedAt = null;
+        }
+      } else {
+        const terminal = classifyTerminalState(live);
+        if (terminal) {
+          // Urgent attention states (`needs_you` / `interrupted`) trigger immediately without waiting for debounce
+          const immediate = terminal.state === 'needs_you' || terminal.state === 'interrupted';
+          item.nonWorkingStreak = (item.nonWorkingStreak ?? 0) + 1;
+          if (immediate || item.nonWorkingStreak >= debounce) {
+            if (!item.terminalState) {
+              item.terminalState = terminal.state;
+              item.terminalAt = nowIso;
+            } else if (immediate && item.terminalState !== terminal.state) {
+              item.terminalState = terminal.state;
+              item.terminalAt = nowIso;
+              item.notifiedAt = null;
+            }
+            item.terminalDetail = terminal.detail;
+          }
+        }
+      }
+    } else if (item.everSeenWorking && !item.terminalState) {
+      // Previously active session disappeared from `--active` list (closed / finished)
+      item.nonWorkingStreak = (item.nonWorkingStreak ?? 0) + 1;
+      if (item.nonWorkingStreak >= debounce) {
+        item.lastTurn = 'closed';
+        item.lastTaskKind = 'closed';
+        item.terminalState = 'closed';
+        item.terminalAt = nowIso;
+        item.terminalDetail = '会话已结束或离开活跃列表';
+      }
+    }
+  }
+
+  if (!dutyCtx.active) {
+    return { dutyCtx, shouldAlert: false, reason: 'duty_inactive', itemsToNotify: [] };
+  }
+
+  if (dutyCtx.alertsSent >= dutyCtx.maxAlerts) {
+    return { dutyCtx, shouldAlert: false, reason: 'max_alerts_reached', itemsToNotify: [] };
+  }
+
+  const monitoredItems = watchedEntries.filter(item => !item.larkAppId || isBotAllowed(item.larkAppId, state.config));
+
+  // Deadline conclusion for manual duty
+  if (dutyCtx.deadlineReached) {
+    const unnotified = monitoredItems.filter(item => item.terminalState && !item.notifiedAt);
+    state.duty.manualEnabled = false;
+    state.duty.manualDeadlineAt = null;
+    if (unnotified.length > 0 || monitoredItems.length > 0) {
+      return {
+        dutyCtx,
+        shouldAlert: true,
+        reason: 'deadline_reached',
+        level: dutyCtx.level,
+        itemsToNotify: unnotified.length > 0 ? unnotified : monitoredItems,
+        allTracked: monitoredItems,
+      };
+    }
+    return { dutyCtx, shouldAlert: false, reason: 'deadline_empty', itemsToNotify: [] };
+  }
+
+  if (monitoredItems.length === 0) {
+    return { dutyCtx, shouldAlert: false, reason: 'no_watched_items', itemsToNotify: [] };
+  }
+
+  const unnotifiedTerminal = monitoredItems.filter(item => item.terminalState && !item.notifiedAt);
+  if (unnotifiedTerminal.length === 0) {
+    return { dutyCtx, shouldAlert: false, reason: 'none_finished', itemsToNotify: [] };
+  }
+
+  const stillWorking = monitoredItems.filter(item => !item.terminalState);
+  const urgentBlocked = unnotifiedTerminal.filter(
+    item => item.terminalState === 'needs_you' || item.terminalState === 'interrupted',
+  );
+
+  // Determine effective alert level (high-priority item escalates to phone if lower)
+  const hasHighPriority = unnotifiedTerminal.some(item => item.priority === 'high');
+  const effectiveLevel = hasHighPriority && dutyCtx.level === 'summary' ? 'app' : dutyCtx.level;
+
+  if (state.config.alertOnNeedsYou && urgentBlocked.length > 0) {
+    return {
+      dutyCtx,
+      shouldAlert: true,
+      reason: 'needs_you_early',
+      level: effectiveLevel,
+      itemsToNotify: unnotifiedTerminal,
+      allTracked: monitoredItems,
+    };
+  }
+
+  const mode = state.config.triggerMode || 'all_done';
+  if (mode === 'batch_n') {
+    const threshold = Math.max(1, state.config.batchThreshold ?? 5);
+    if (unnotifiedTerminal.length >= threshold || stillWorking.length === 0) {
+      return {
+        dutyCtx,
+        shouldAlert: true,
+        reason: stillWorking.length === 0 ? 'all_done' : 'batch_threshold_reached',
+        level: effectiveLevel,
+        itemsToNotify: unnotifiedTerminal,
+        allTracked: monitoredItems,
+      };
+    }
+    return { dutyCtx, shouldAlert: false, reason: 'batch_waiting', itemsToNotify: [] };
+  }
+
+  // Default: all_done
+  if (stillWorking.length === 0) {
+    return {
+      dutyCtx,
+      shouldAlert: true,
+      reason: 'all_done',
+      level: effectiveLevel,
+      itemsToNotify: unnotifiedTerminal,
+      allTracked: monitoredItems,
+    };
+  }
+
+  return { dutyCtx, shouldAlert: false, reason: 'still_working', itemsToNotify: [] };
+}
+
+export function upsertWatchedTopic(state, params) {
+  const topicKey = makeTopicKey(params);
+  const existing = state.watched[topicKey];
+  const nowIso = new Date().toISOString();
+  const entry = {
+    topicKey,
+    sessionId: params.sessionId ?? existing?.sessionId ?? '',
+    larkAppId: params.larkAppId ?? existing?.larkAppId ?? '',
+    botName: params.botName ?? existing?.botName ?? '',
+    chatId: params.chatId ?? existing?.chatId ?? '',
+    rootMessageId: params.rootMessageId ?? existing?.rootMessageId ?? '',
+    threadId: params.threadId ?? existing?.threadId ?? null,
+    feishuThreadLink: params.feishuThreadLink ?? existing?.feishuThreadLink ?? null,
+    title: params.title ?? existing?.title ?? `话题 ${String(params.rootMessageId || params.sessionId || '').slice(-8)}`,
+    priority: params.priority === 'high' ? 'high' : (existing?.priority ?? 'normal'),
+    addedAt: existing?.addedAt ?? nowIso,
+    addedBy: params.addedBy ?? existing?.addedBy ?? 'user',
+    source: params.source ?? existing?.source ?? 'slash',
+    everSeenWorking: existing?.everSeenWorking ?? Boolean(params.isWorking),
+    lastTurn: params.turn ?? existing?.lastTurn ?? 'unknown',
+    lastTaskKind: params.taskKind ?? existing?.lastTaskKind ?? 'unknown',
+    nonWorkingStreak: existing?.nonWorkingStreak ?? 0,
+    terminalState: existing?.terminalState ?? null,
+    terminalAt: existing?.terminalAt ?? null,
+    terminalDetail: existing?.terminalDetail ?? null,
+    notifiedAt: existing?.notifiedAt ?? null,
+  };
+  state.watched[topicKey] = entry;
+  return entry;
+}
