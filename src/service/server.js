@@ -152,8 +152,11 @@ async function runPollCycle() {
 
     if (evaluation.shouldAlert) {
       const nowIso = new Date().toISOString();
+      // Snapshot items by value so concurrent /api/state refreshes cannot mutate history payloads
+      const itemsSnapshot = structuredClone(evaluation.itemsToNotify);
+      const allTrackedSnapshot = structuredClone(evaluation.allTracked);
       // Mark counters & notifiedAt BEFORE dispatch to guarantee zero duplicate calls on crash/overlap
-      for (const item of evaluation.itemsToNotify) {
+      for (const item of itemsSnapshot) {
         if (state.watched[item.topicKey]) {
           state.watched[item.topicKey].notifiedAt = nowIso;
         }
@@ -177,8 +180,8 @@ async function runPollCycle() {
           dutyCtx: evaluation.dutyCtx,
           reason: evaluation.reason,
           level: evaluation.level,
-          itemsToNotify: evaluation.itemsToNotify,
-          allTracked: evaluation.allTracked,
+          itemsToNotify: itemsSnapshot,
+          allTracked: allTrackedSnapshot,
         });
       } catch (err) {
         result = { ok: false, method: 'error', error: err?.message || String(err) };
@@ -189,8 +192,8 @@ async function runPollCycle() {
         level: evaluation.level,
         source: evaluation.dutyCtx.source,
         windowKey: evaluation.dutyCtx.windowKey,
-        itemCount: evaluation.itemsToNotify.length,
-        items: evaluation.itemsToNotify.map(i => ({
+        itemCount: itemsSnapshot.length,
+        items: itemsSnapshot.map(i => ({
           topicKey: i.topicKey,
           title: i.title,
           botName: i.botName,

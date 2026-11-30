@@ -1,11 +1,8 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { resolveBotmuxBin } from './observe.js';
-
-const execFileAsync = promisify(execFile);
 
 const LEVEL_LABELS = {
   summary: '飞书汇总',
@@ -62,7 +59,58 @@ export function formatBuzzShortText({ reason, itemsToNotify, allTracked }) {
   return `【Watchman 提醒】${titleReason}（${doneCount}/${total}），详细汇总与话题直达链接已私聊发送，请查看飞书消息。`;
 }
 
-export async function postDirectSummary({ botAppId, userOpenId, chatId, text, botmuxBin }) {
+export function runBotmuxCommand(bin, args, { timeoutMs = 30_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGTERM');
+      reject(new Error(`botmux command timed out after ${timeoutMs}ms: ${stderr.trim() || stdout.trim()}`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.setEncoding('utf-8');
+    child.stderr.setEncoding('utf-8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const detail = stderr.trim() || stdout.trim() || `exit code ${code}`;
+        reject(new Error(`botmux post failed (exit ${code}): ${detail}`));
+        return;
+      }
+      resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+export async function postMessage({
+  botAppId,
+  userOpenId,
+  chatId,
+  text,
+  urgent,
+  urgentUsers,
+  recallAfterSec,
+  botmuxBin,
+  runner = runBotmuxCommand,
+}) {
   const bin = botmuxBin || resolveBotmuxBin();
   const args = ['post', '--bot', botAppId];
   if (userOpenId) {
@@ -73,65 +121,32 @@ export async function postDirectSummary({ botAppId, userOpenId, chatId, text, bo
     throw new Error('watchman_missing_notify_target');
   }
 
+  if (urgent && urgent !== 'summary') {
+    args.push('--urgent', urgent);
+    if (!userOpenId && Array.isArray(urgentUsers) && urgentUsers.length > 0) {
+      args.push('--urgent-user', urgentUsers.join(','));
+    }
+  }
+  if (Number.isInteger(recallAfterSec) && recallAfterSec > 0) {
+    args.push('--recall-after', String(recallAfterSec));
+  }
+
   const tmpDir = mkdtempSync(join(tmpdir(), 'watchman-post-'));
-  const textFile = join(tmpDir, 'summary.txt');
+  const textFile = join(tmpDir, 'message.txt');
   try {
     writeFileSync(textFile, text, 'utf-8');
     args.push('--text-file', textFile);
-    const { stdout } = await execFileAsync(bin, args, {
-      timeout: 30_000,
-      maxBuffer: 2 * 1024 * 1024,
-      env: process.env,
-    });
-    return { ok: true, method: 'botmux_post', output: stdout.trim() };
+    const { stdout } = await runner(bin, args, { timeoutMs: 30_000 });
+    let receipt = null;
+    try {
+      receipt = JSON.parse(stdout);
+    } catch {
+      receipt = { raw: stdout };
+    }
+    return { ok: true, receipt };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
-}
-
-export function buildHeadlessUrgentPrompt({
-  userOpenId,
-  level,
-  summaryText,
-  buzzShortText,
-  autoRecallBuzzSec,
-}) {
-  const urgentCmd = level === 'phone'
-    ? 'urgent_phone'
-    : level === 'sms'
-      ? 'urgent_sms'
-      : 'urgent_app';
-  const recallSection = autoRecallBuzzSec > 0
-    ? `
-4. 为了避免飞书客户端残留消不掉的加急红标（⚡），在发起加急成功后，执行 \`sleep ${autoRecallBuzzSec}\`，然后**只撤回第 2 步发出的那条简短响铃消息**（保留第 1 步的永久汇总消息）：
-   \`\`\`bash
-   LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 LARK_CLI_NO_PROXY_WARN=1 lark-cli im messages delete --as bot --message-id "$BUZZ_MSG_ID" --yes
-   \`\`\`
-   注意：撤回权限已经过用户提前授权，仅用于清理这条临时响铃消息。`
-    : '\n4. 无需撤回响铃消息，完成后直接结束。';
-
-  return `你是 Watchman 值守哨兵唤醒的一次性通知执行器。请严格按以下 4 步执行，不要做多余解释，不要修改代码文件：
-
-1. 先以 bot 身份向用户 \`${userOpenId}\` 发送一条**不加急的永久汇总私聊消息**（完整保留以下正文）：
-   \`\`\`bash
-   LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 LARK_CLI_NO_PROXY_WARN=1 lark-cli im +messages-send --as bot --user-id "${userOpenId}" --text - <<'WATCHMAN_SUMMARY_EOF'
-${summaryText}
-WATCHMAN_SUMMARY_EOF
-   \`\`\`
-
-2. 再向用户 \`${userOpenId}\` 发送一条**简短私聊纯文本响铃消息**，并提取返回 JSON 里的 \`data.message_id\` 到 \`BUZZ_MSG_ID\`：
-   \`\`\`bash
-   SEND_JSON=$(LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 LARK_CLI_NO_PROXY_WARN=1 lark-cli im +messages-send --as bot --user-id "${userOpenId}" --text "${buzzShortText.replace(/"/g, '\\"')}")
-   BUZZ_MSG_ID=$(printf '%s' "$SEND_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("data",{}).get("message_id",""))')
-   \`\`\`
-
-3. 立即对 \`$BUZZ_MSG_ID\` 发起飞书 **${LEVEL_LABELS[level] || level}**（\`${urgentCmd}\`）：
-   \`\`\`bash
-   LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 LARK_CLI_NO_PROXY_WARN=1 lark-cli im messages ${urgentCmd} --as bot --message-id "$BUZZ_MSG_ID" --user-id-type open_id --data '{"user_id_list":["${userOpenId}"]}'
-   \`\`\`
-${recallSection}
-
-完成后输出简短 JSON 总结（包含 summarySent、buzzMessageId、urgentOk、recalled）。`;
 }
 
 export async function dispatchNotification({
@@ -142,6 +157,7 @@ export async function dispatchNotification({
   itemsToNotify,
   allTracked,
   botmuxBin,
+  runner = runBotmuxCommand,
 }) {
   const botAppId = state.config.notifyBotAppId
     || itemsToNotify.find(i => i.larkAppId)?.larkAppId
@@ -155,64 +171,62 @@ export async function dispatchNotification({
 
   const summaryText = formatSummaryText({ reason, level, itemsToNotify, allTracked, dutyCtx });
 
-  // Zero-token fast path for plain summary level (or if no userOpenId is set yet for P2P buzz)
-  if (level === 'summary' || !userOpenId) {
-    return postDirectSummary({ botAppId, userOpenId, chatId, text: summaryText, botmuxBin });
-  }
-
-  const buzzShortText = formatBuzzShortText({ reason, itemsToNotify, allTracked });
-  const autoRecallBuzzSec = state.config.autoRecallBuzzSec ?? 90;
-  const prompt = buildHeadlessUrgentPrompt({
+  // Step 1: Always send the permanent non-urgent summary first (0 token, fast)
+  const summaryRes = await postMessage({
+    botAppId,
     userOpenId,
-    level,
-    summaryText,
-    buzzShortText,
-    autoRecallBuzzSec,
+    chatId,
+    text: summaryText,
+    botmuxBin,
+    runner,
   });
 
-  const bin = botmuxBin || resolveBotmuxBin();
-  const tmpDir = mkdtempSync(join(tmpdir(), 'watchman-notify-'));
-  const promptFile = join(tmpDir, 'prompt.md');
-  try {
-    writeFileSync(promptFile, prompt, 'utf-8');
-    const timeoutSec = Math.max(120, autoRecallBuzzSec + 90);
-    const { stdout } = await execFileAsync(
-      bin,
-      [
-        'session', 'start', '--headless',
-        '--bot', botAppId,
-        '--working-dir', homedir(),
-        '--prompt-file', promptFile,
-        '--name', `Watchman ${LEVEL_LABELS[level] || level}`,
-        '--timeout', String(timeoutSec),
-        '--json',
-      ],
-      {
-        timeout: (timeoutSec + 30) * 1000,
-        maxBuffer: 4 * 1024 * 1024,
-        env: process.env,
-      },
-    );
+  if (level === 'summary' || !userOpenId) {
     return {
       ok: true,
-      method: `headless_${level}`,
-      output: stdout.trim().slice(0, 1000),
+      method: 'botmux_post_summary',
+      summaryMessageId: summaryRes.receipt?.messageId || null,
     };
-  } catch (err) {
-    // Safety net: never drop the alert completely if headless session fails
-    const fallback = await postDirectSummary({
+  }
+
+  // Step 2: Send separate short DM text with --urgent <level> and optional --recall-after
+  // so permanent summary stays intact and ⚡ badge is automatically cleaned up
+  const buzzShortText = formatBuzzShortText({ reason, itemsToNotify, allTracked });
+  const recallAfterSec = state.config.autoRecallBuzzSec > 0 ? state.config.autoRecallBuzzSec : undefined;
+
+  try {
+    const buzzRes = await postMessage({
       botAppId,
       userOpenId,
-      chatId,
-      text: `${summaryText}\n\n（注：${LEVEL_LABELS[level]}唤醒失败，已降级为普通提醒：${err?.message || err}）`,
+      text: buzzShortText,
+      urgent: level,
+      recallAfterSec,
       botmuxBin,
-    }).catch(() => null);
+      runner,
+    });
+    const urgentInfo = buzzRes.receipt?.urgent;
+    if (urgentInfo && urgentInfo.sent === false) {
+      return {
+        ok: false,
+        method: `botmux_post_urgent_${level}`,
+        summaryMessageId: summaryRes.receipt?.messageId || null,
+        buzzMessageId: buzzRes.receipt?.messageId || null,
+        error: urgentInfo.error || 'urgent_not_sent',
+      };
+    }
     return {
-      ok: Boolean(fallback?.ok),
-      method: 'fallback_post',
+      ok: true,
+      method: `botmux_post_urgent_${level}`,
+      summaryMessageId: summaryRes.receipt?.messageId || null,
+      buzzMessageId: buzzRes.receipt?.messageId || null,
+      recallScheduledSec: buzzRes.receipt?.recallScheduledSec ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      method: `botmux_post_urgent_${level}_failed`,
+      summaryMessageId: summaryRes.receipt?.messageId || null,
       error: err?.message || String(err),
     };
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
   }
 }

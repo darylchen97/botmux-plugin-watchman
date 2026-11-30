@@ -16,7 +16,7 @@ import {
   upsertWatchedTopic,
 } from '../src/core/evaluator.js';
 import { buildControlCard, buildWatchMarkedCard } from '../src/core/cards.js';
-import { formatBuzzShortText, formatSummaryText } from '../src/core/notifier.js';
+import { dispatchNotification, formatBuzzShortText, formatSummaryText } from '../src/core/notifier.js';
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -156,6 +156,54 @@ test('evaluateTick enforces debounce, all_done, batch_n, and needs_you early ale
   assert.match(summary, /Task 1/);
   assert.match(summary, /Task 2/);
   assert.match(formatBuzzShortText({ reason: res.reason, itemsToNotify: res.itemsToNotify, allTracked: res.allTracked }), /2\/2/);
+});
+
+test('dispatchNotification sends permanent summary then zero-token urgent buzz with recall-after', async () => {
+  const state = createDefaultState();
+  state.config.notifyBotAppId = 'cli_bot';
+  state.config.notifyUserOpenId = 'ou_user';
+  state.config.autoRecallBuzzSec = 90;
+
+  const calls = [];
+  const fakeRunner = async (bin, args) => {
+    calls.push({ bin, args });
+    if (args.includes('--urgent')) {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          messageId: 'om_buzz',
+          urgent: { mode: 'phone', sent: true },
+          recallScheduledSec: 90,
+        }),
+        stderr: '',
+      };
+    }
+    return {
+      stdout: JSON.stringify({ ok: true, messageId: 'om_summary' }),
+      stderr: '',
+    };
+  };
+
+  const result = await dispatchNotification({
+    state,
+    dutyCtx: { label: '手动值守中' },
+    reason: 'all_done',
+    level: 'phone',
+    itemsToNotify: [{ topicKey: 'k1', title: 'T1', botName: '1300 GS', terminalState: 'completed' }],
+    allTracked: [{ topicKey: 'k1', title: 'T1', botName: '1300 GS', terminalState: 'completed' }],
+    botmuxBin: 'botmux',
+    runner: fakeRunner,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.method, 'botmux_post_urgent_phone');
+  assert.equal(result.summaryMessageId, 'om_summary');
+  assert.equal(result.buzzMessageId, 'om_buzz');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].args.includes('--urgent'), false);
+  assert.equal(calls[1].args.includes('--urgent'), true);
+  assert.equal(calls[1].args[calls[1].args.indexOf('--urgent') + 1], 'phone');
+  assert.equal(calls[1].args[calls[1].args.indexOf('--recall-after') + 1], '90');
 });
 
 test('Feishu cards pass callback policy without disallowed fields', () => {
