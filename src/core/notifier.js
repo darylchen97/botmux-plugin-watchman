@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveBotmuxBin } from './observe.js';
@@ -104,6 +104,29 @@ export function runBotmuxCommand(bin, args, { timeoutMs = 30_000 } = {}) {
   });
 }
 
+function createPostTempDir() {
+  const candidates = [];
+  const primary = tmpdir();
+  if (primary) candidates.push({ dir: primary, ensure: false });
+  const pluginHome = process.env.BOTMUX_PLUGIN_HOME?.trim();
+  if (pluginHome) candidates.push({ dir: join(pluginHome, 'tmp'), ensure: true });
+  if (process.platform !== 'win32') candidates.push({ dir: '/tmp', ensure: false });
+
+  const seen = new Set();
+  let lastError;
+  for (const { dir, ensure } of candidates) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    try {
+      if (ensure) mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return mkdtempSync(join(dir, 'watchman-post-'));
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
+
 export async function postMessage({
   botAppId,
   userOpenId,
@@ -135,7 +158,7 @@ export async function postMessage({
     args.push('--recall-after', String(recallAfterSec));
   }
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'watchman-post-'));
+  const tmpDir = createPostTempDir();
   const textFile = join(tmpDir, 'message.txt');
   try {
     writeFileSync(textFile, text, 'utf-8');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,7 @@ import {
   upsertWatchedTopic,
 } from '../src/core/evaluator.js';
 import { buildControlCard, buildWatchMarkedCard } from '../src/core/cards.js';
-import { dispatchNotification, formatBuzzShortText, formatSummaryText } from '../src/core/notifier.js';
+import { dispatchNotification, formatBuzzShortText, formatSummaryText, postMessage } from '../src/core/notifier.js';
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -384,6 +384,67 @@ test('dispatchNotification sends permanent summary then zero-token urgent buzz w
   assert.equal(calls[1].args.includes('--urgent'), true);
   assert.equal(calls[1].args[calls[1].args.indexOf('--urgent') + 1], 'phone');
   assert.equal(calls[1].args[calls[1].args.indexOf('--recall-after') + 1], '90');
+});
+
+test('postMessage falls back when TMPDIR points to a deleted directory', async () => {
+  const prevEnv = {
+    TMPDIR: process.env.TMPDIR,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    BOTMUX_PLUGIN_HOME: process.env.BOTMUX_PLUGIN_HOME,
+  };
+  const pluginHome = mkdtempSync(join(tmpdir(), 'watchman-fallback-home-'));
+  const missingTmp = join(pluginHome, 'deleted-session-tmp');
+  const seenFiles = [];
+  const fakeRunner = async (_bin, args) => {
+    const idx = args.indexOf('--text-file');
+    assert.notEqual(idx, -1);
+    const filePath = args[idx + 1];
+    seenFiles.push({ filePath, content: readFileSync(filePath, 'utf-8') });
+    return { stdout: JSON.stringify({ ok: true, messageId: 'om_fallback' }), stderr: '' };
+  };
+
+  try {
+    process.env.TMPDIR = missingTmp;
+    process.env.TEMP = missingTmp;
+    process.env.TMP = missingTmp;
+    process.env.BOTMUX_PLUGIN_HOME = pluginHome;
+
+    const resWithHome = await postMessage({
+      botAppId: 'cli_bot',
+      userOpenId: 'ou_user',
+      text: 'hello plugin home fallback',
+      botmuxBin: 'botmux',
+      runner: fakeRunner,
+    });
+    assert.equal(resWithHome.ok, true);
+    assert.equal(seenFiles.length, 1);
+    assert.ok(seenFiles[0].filePath.startsWith(join(pluginHome, 'tmp', 'watchman-post-')));
+    assert.equal(seenFiles[0].content, 'hello plugin home fallback');
+    assert.equal(existsSync(dirname(seenFiles[0].filePath)), false);
+
+    if (process.platform !== 'win32') {
+      delete process.env.BOTMUX_PLUGIN_HOME;
+      const resSystemTmp = await postMessage({
+        botAppId: 'cli_bot',
+        userOpenId: 'ou_user',
+        text: 'hello /tmp fallback',
+        botmuxBin: 'botmux',
+        runner: fakeRunner,
+      });
+      assert.equal(resSystemTmp.ok, true);
+      assert.equal(seenFiles.length, 2);
+      assert.ok(seenFiles[1].filePath.startsWith('/tmp/watchman-post-'));
+      assert.equal(seenFiles[1].content, 'hello /tmp fallback');
+      assert.equal(existsSync(dirname(seenFiles[1].filePath)), false);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(pluginHome, { recursive: true, force: true });
+  }
 });
 
 test('Feishu cards pass callback policy without disallowed fields', () => {
