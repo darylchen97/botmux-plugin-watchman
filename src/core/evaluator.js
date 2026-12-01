@@ -270,10 +270,15 @@ export function applyAutoWatch(state, observedSessions, nowMs = Date.now()) {
   return added;
 }
 
-export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
+export function evaluateTick(state, observedSessions, nowMs = Date.now(), options = {}) {
   const dutyCtx = resolveActiveDuty(state, nowMs);
   const nowIso = new Date(nowMs).toISOString();
   const debounce = Math.max(1, state.config.debouncePolls ?? 2);
+  const onlineBotAppIds = options.onlineBotAppIds instanceof Set
+    ? options.onlineBotAppIds
+    : Array.isArray(options.onlineBotAppIds)
+      ? new Set(options.onlineBotAppIds)
+      : null;
 
   // Continuous default auto-tagging for newly started working sessions (per-group or global)
   applyAutoWatch(state, observedSessions, nowMs);
@@ -295,10 +300,10 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
     }
   }
 
-  const watchedEntries = Object.values(state.watched);
+  const keysToRemove = [];
 
   // Always update tracked metadata/transitions so UI & /watchman status stay fresh
-  for (const item of watchedEntries) {
+  for (const item of Object.values(state.watched)) {
     const live = findObservedSession(item, observedSessions);
     if (live) {
       item.sessionId = live.sessionId || item.sessionId;
@@ -317,6 +322,19 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
       }
       item.lastTurn = live.turn;
       item.lastTaskKind = live.taskKind;
+      item.missingStreak = 0;
+
+      if (live.closed || live.liveness === 'closed' || live.taskKind === 'closed') {
+        const needsFinalAlert = dutyCtx.active && item.everSeenWorking && !item.notifiedAt;
+        if (needsFinalAlert) {
+          item.terminalState = 'closed';
+          item.terminalAt = item.terminalAt || nowIso;
+          item.terminalDetail = '会话已关闭';
+        } else {
+          keysToRemove.push(item.topicKey);
+        }
+        continue;
+      }
 
       if (live.isWorking) {
         item.everSeenWorking = true;
@@ -347,18 +365,37 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
           }
         }
       }
-    } else if (item.everSeenWorking && !item.terminalState) {
-      // Previously active session disappeared from `--active` list (closed / finished)
-      item.nonWorkingStreak = (item.nonWorkingStreak ?? 0) + 1;
-      if (item.nonWorkingStreak >= debounce) {
-        item.lastTurn = 'closed';
-        item.lastTaskKind = 'closed';
-        item.terminalState = 'closed';
-        item.terminalAt = nowIso;
-        item.terminalDetail = '会话已结束或离开活跃列表';
+    } else {
+      // Only treat a missing session as closed when its daemon was confirmed online
+      const daemonConfirmedOnline = onlineBotAppIds === null
+        ? true
+        : (!item.larkAppId || onlineBotAppIds.has(item.larkAppId));
+      if (!daemonConfirmedOnline) continue;
+
+      item.missingStreak = (item.missingStreak ?? 0) + 1;
+      // Already-notified sessions can be pruned right away once missing from active list;
+      // others wait for debouncePolls to guard against transient glitches.
+      const pruneImmediately = Boolean(item.notifiedAt);
+      if (pruneImmediately || item.missingStreak >= debounce) {
+        const needsFinalAlert = dutyCtx.active && item.everSeenWorking && !item.notifiedAt && item.terminalState !== 'completed';
+        if (needsFinalAlert) {
+          item.lastTurn = 'closed';
+          item.lastTaskKind = 'closed';
+          item.terminalState = 'closed';
+          item.terminalAt = item.terminalAt || nowIso;
+          item.terminalDetail = '会话已关闭或离开活跃列表';
+        } else {
+          keysToRemove.push(item.topicKey);
+        }
       }
     }
   }
+
+  for (const key of keysToRemove) {
+    delete state.watched[key];
+  }
+
+  const watchedEntries = Object.values(state.watched);
 
   if (!dutyCtx.active) {
     return { dutyCtx, shouldAlert: false, reason: 'duty_inactive', itemsToNotify: [] };

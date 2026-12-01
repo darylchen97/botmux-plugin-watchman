@@ -142,12 +142,19 @@ function disableManualDuty() {
   state = saveState(state);
 }
 
+function onlineBotAppIdsFrom(observed) {
+  const bots = Array.isArray(observed?.bots) ? observed.bots : [];
+  return new Set(bots.filter(b => b.probeStatus === 'ok' && b.larkAppId).map(b => b.larkAppId));
+}
+
 async function runPollCycle() {
   if (pollInFlight) return { skipped: true };
   pollInFlight = true;
   try {
     const observed = await refreshObservation();
-    const evaluation = evaluateTick(state, observed.sessions, Date.now());
+    const evaluation = evaluateTick(state, observed.sessions, Date.now(), {
+      onlineBotAppIds: onlineBotAppIdsFrom(observed),
+    });
     state = saveState(state);
 
     if (evaluation.shouldAlert) {
@@ -203,9 +210,11 @@ async function runPollCycle() {
         method: result?.method || 'unknown',
         error: result?.error || null,
       });
-      if (result?.ok && state.config.autoCleanNotified) {
+      if (result?.ok) {
         for (const item of itemsSnapshot) {
-          if (state.watched[item.topicKey]?.terminalState) {
+          const cur = state.watched[item.topicKey];
+          if (!cur) continue;
+          if (cur.terminalState === 'closed' || (state.config.autoCleanNotified && cur.terminalState)) {
             delete state.watched[item.topicKey];
           }
         }
@@ -276,7 +285,7 @@ async function handleSlashCommand(reqBody) {
 
   learnDefaultTargets({ larkAppId, openId: senderOpenId, chatId });
   await refreshObservation();
-  evaluateTick(state, lastObserved.sessions, Date.now());
+  evaluateTick(state, lastObserved.sessions, Date.now(), { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
 
   if (command === '/watch') {
     if (!chatId || !anchor) {
@@ -433,7 +442,7 @@ async function handleCardAction(reqBody) {
   const operatorOpenId = reqBody.operator?.open_id || '';
   learnDefaultTargets({ larkAppId: reqBody.larkAppId, openId: operatorOpenId });
   await refreshObservation();
-  evaluateTick(state, lastObserved.sessions, Date.now());
+  evaluateTick(state, lastObserved.sessions, Date.now(), { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
 
   let toast = { type: 'success', content: '已更新' };
   let notice = '';
@@ -567,7 +576,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/state') {
       if (url.searchParams.get('refresh') !== '0') {
         await refreshObservation();
-        evaluateTick(state, lastObserved.sessions, Date.now());
+        evaluateTick(state, lastObserved.sessions, Date.now(), { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
         state = saveState(state);
       }
       sendJson(res, 200, buildApiStatePayload());
@@ -650,7 +659,7 @@ const server = createServer(async (req, res) => {
       const body = await readJsonBody(req);
       state.config = mergeConfig(state.config, body);
       await refreshObservation();
-      evaluateTick(state, lastObserved.sessions, Date.now());
+      evaluateTick(state, lastObserved.sessions, Date.now(), { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
       state = saveState(state);
       scheduleNextPoll();
       sendJson(res, 200, buildApiStatePayload());

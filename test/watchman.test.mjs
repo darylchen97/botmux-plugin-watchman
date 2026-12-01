@@ -116,6 +116,42 @@ test('autoWatchMode tags matching groups/all without resurrecting manually unwat
   assert.equal(state.ignoredTopics['oc_groupA:om_3'], undefined);
 });
 
+test('evaluateTick prunes closed sessions safely while preserving items if daemon is offline', () => {
+  const now = Date.now();
+  const state = createDefaultState();
+  state.config.debouncePolls = 2;
+  state.duty.manualEnabled = true;
+
+  // 1) Already-notified completed session that gets closed -> pruned immediately when daemon is online
+  const notified = upsertWatchedTopic(state, {
+    sessionId: 's-notified', chatId: 'oc_1', rootMessageId: 'om_1', larkAppId: 'cli_1', title: '已通知后关闭', isWorking: true,
+  });
+  notified.terminalState = 'completed';
+  notified.notifiedAt = new Date(now - 60_000).toISOString();
+
+  // 2) Working unnotified session that gets closed -> triggers closed alert first instead of silently vanishing
+  upsertWatchedTopic(state, {
+    sessionId: 's-running', chatId: 'oc_1', rootMessageId: 'om_2', larkAppId: 'cli_1', title: '运行中关闭', isWorking: true,
+  });
+
+  // Daemon offline: neither item is pruned or marked closed
+  evaluateTick(state, [], now, { onlineBotAppIds: new Set() });
+  assert.ok(state.watched['oc_1:om_1']);
+  assert.ok(state.watched['oc_1:om_2']);
+  assert.equal(state.watched['oc_1:om_2'].terminalState, null);
+
+  // Daemon online, poll 1: s-notified pruned immediately, s-running waits debounce (streak=1)
+  evaluateTick(state, [], now + 30_000, { onlineBotAppIds: new Set(['cli_1']) });
+  assert.equal(state.watched['oc_1:om_1'], undefined);
+  assert.ok(state.watched['oc_1:om_2']);
+  assert.equal(state.watched['oc_1:om_2'].terminalState, null);
+
+  // Daemon online, poll 2: s-running hits debounce -> marked closed & triggers alert
+  const res = evaluateTick(state, [], now + 60_000, { onlineBotAppIds: new Set(['cli_1']) });
+  assert.equal(res.shouldAlert, true);
+  assert.equal(state.watched['oc_1:om_2'].terminalState, 'closed');
+});
+
 test('snapshotWorkingSessions skips stale working sessions (>6h)', () => {
   const now = Date.now();
   const payload = {
