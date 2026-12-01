@@ -218,7 +218,7 @@ test('normalizeObservedPayload extracts clean raw.title and previewBotText and u
   };
 
   const normalized = normalizeObservedPayload(payload, { nowMs: now });
-  assert.equal(normalized.sessions[0].title, '主题：【配置代码化1.5】发布权限排查');
+  assert.equal(normalized.sessions[0].title, '【配置代码化1.5】发布权限排查');
   assert.equal(normalized.sessions[0].previewBotText, '已定位根因：权限缓存未刷新');
   assert.equal(normalized.sessions[0].hasRichTitle, true);
 
@@ -232,8 +232,138 @@ test('normalizeObservedPayload extracts clean raw.title and previewBotText and u
     isWorking: true,
   });
   evaluateTick(state, normalized.sessions, now);
-  assert.equal(state.watched['oc_1:om_1'].title, '主题：【配置代码化1.5】发布权限排查');
+  assert.equal(state.watched['oc_1:om_1'].title, '【配置代码化1.5】发布权限排查');
   assert.equal(state.watched['oc_1:om_1'].terminalDetail, '已定位根因：权限缓存未刷新');
+});
+
+test('normalizeObservedPayload cleans truncated forwarded XML, strips noise, falls back on low-info prompts, and respects explicit titles', () => {
+  const now = Date.now();
+  const payload = {
+    observedAt: now,
+    daemons: [
+      {
+        larkAppId: 'cli_bot1',
+        probe: { status: 'ok' },
+        sessions: [
+          {
+            identity: { sessionId: '01c66c67-1111', larkAppId: 'cli_bot1', botName: '450 MT', chatId: 'oc_1', rootMessageId: 'om_fwd' },
+            turn: 'idle',
+            liveness: 'alive',
+            task: { kind: 'idle', summary: '已写入 Task，并回读核对成功。' },
+            raw: {
+              title: '<forwarded_messages>\n  <participants>\n    <p id="A',
+              previewUserText: '@450 MT 确认',
+              previewBotText: '**已写入 Task**，并回读核对成功。 - **TaskID**：20261202001 - **任务标题**：搭建权限故障演练环境与告警 - **状态**：待办',
+            },
+          },
+          {
+            identity: { sessionId: 'cdd35700-2222', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_low_pending' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: {
+              title: '@1300 GS 分析一下',
+              previewUserText: '@1300 GS 分析一下',
+              previewBotText: null,
+            },
+          },
+          {
+            identity: { sessionId: '367d9ff8-3333', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_low_done' },
+            turn: 'idle',
+            liveness: 'alive',
+            task: { kind: 'idle' },
+            raw: {
+              title: '<p>@1300 GS 分析一下报错原因</p>',
+              previewUserText: '@1300 GS 分析一下报错原因',
+              previewBotText: '# 报错根因分析：`MObjectAuthentication` SLI 下降 **直接结论**：本次告警由下游超时引发。',
+            },
+          },
+          {
+            identity: { sessionId: '50f357a2-4444', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_topic' },
+            turn: 'idle',
+            liveness: 'alive',
+            task: { kind: 'idle' },
+            raw: {
+              title: '主题：任务名称优化（MTTR < 15 分钟）\n[图片 1]\n@1300 GS 这个看着不太方便\nhttps',
+              previewUserText: '@1300 GS A',
+              previewBotText: '已完成',
+            },
+          },
+          {
+            identity: { sessionId: 'explicit-5555', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_explicit' },
+            turn: 'idle',
+            liveness: 'alive',
+            task: { kind: 'idle', summary: '不该覆盖显式命名' },
+            raw: {
+              title: '分析',
+              titleSource: 'agent',
+              previewBotText: '# 其他标题',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const normalized = normalizeObservedPayload(payload, { nowMs: now });
+  const byRoot = Object.fromEntries(normalized.sessions.map(s => [s.rootMessageId, s]));
+
+  assert.equal(byRoot.om_fwd.title, '搭建权限故障演练环境与告警');
+  assert.equal(byRoot.om_fwd.hasRichTitle, true);
+
+  assert.equal(byRoot.om_low_pending.title, '分析一下');
+  assert.equal(byRoot.om_low_pending.hasRichTitle, false);
+
+  assert.equal(byRoot.om_low_done.title, '报错根因分析：MObjectAuthentication SLI 下降');
+  assert.equal(byRoot.om_low_done.hasRichTitle, true);
+
+  assert.equal(byRoot.om_topic.title, '任务名称优化（MTTR < 15 分钟）');
+  assert.equal(byRoot.om_topic.hasRichTitle, true);
+
+  assert.equal(byRoot.om_explicit.title, '分析');
+  assert.equal(byRoot.om_explicit.hasRichTitle, true);
+
+  // Verify stale dirty title in watchman state ("<p id=\"A") upgrades automatically on next tick
+  const state = createDefaultState();
+  upsertWatchedTopic(state, {
+    sessionId: '01c66c67-1111',
+    chatId: 'oc_1',
+    rootMessageId: 'om_fwd',
+    title: '<p id="A',
+    isWorking: true,
+  });
+  upsertWatchedTopic(state, {
+    sessionId: 'cdd35700-2222',
+    chatId: 'oc_1',
+    rootMessageId: 'om_low_pending',
+    title: '@1300 GS 分析一下',
+    isWorking: true,
+  });
+  evaluateTick(state, normalized.sessions, now);
+  assert.equal(state.watched['oc_1:om_fwd'].title, '搭建权限故障演练环境与告警');
+  assert.equal(state.watched['oc_1:om_low_pending'].title, '分析一下');
+
+  // Once the bot replies on the low-info session, evaluateTick upgrades its title automatically
+  const afterReply = normalizeObservedPayload({
+    observedAt: now + 30_000,
+    daemons: [{
+      larkAppId: 'cli_bot1',
+      probe: { status: 'ok' },
+      sessions: [{
+        identity: { sessionId: 'cdd35700-2222', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_low_pending' },
+        turn: 'idle',
+        liveness: 'alive',
+        task: { kind: 'idle' },
+        raw: {
+          title: '@1300 GS 分析一下',
+          previewUserText: '@1300 GS 分析一下',
+          previewBotText: '### 一句话结论 夜间值守的「自动快照」并没有触发。截图里任务被自动加入清单是因为全局自动打标。',
+        },
+      }],
+    }],
+  }, { nowMs: now + 30_000 });
+  evaluateTick(state, afterReply.sessions, now + 30_000);
+  assert.equal(state.watched['oc_1:om_low_pending'].title, '夜间值守的「自动快照」并没有触发');
 });
 
 test('evaluateTick enforces debounce, all_done, batch_n, and needs_you early alerts', () => {

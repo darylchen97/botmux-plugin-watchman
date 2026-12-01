@@ -1,4 +1,5 @@
 import { makeTopicKey } from './store.js';
+import { isWeakTitle } from './observe.js';
 
 function parseHHMM(hhmm) {
   if (typeof hhmm !== 'string') return null;
@@ -331,10 +332,7 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
       item.feishuThreadLink = live.feishuThreadLink || item.feishuThreadLink;
       if (live.previewUserText) item.previewUserText = live.previewUserText;
       if (live.previewBotText) item.previewBotText = live.previewBotText;
-      const isFallbackTitle = !item.title
-        || item.title.startsWith('话题 ')
-        || item.title.startsWith('会话 ')
-        || /\([0-9a-f]{8}\)$/.test(item.title);
+      const isFallbackTitle = isWeakTitle(item.title, live.botName || item.botName);
       if (live.title && (live.hasRichTitle || isFallbackTitle)) {
         item.title = live.title;
       }

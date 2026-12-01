@@ -867,7 +867,11 @@ export default function WatchmanDashboard({ api }) {
                   const link = it.feishuThreadLink || ref?.feishuThreadLink || null;
                   const chatId = it.chatId || ref?.chatId || (typeof it.topicKey === 'string' && it.topicKey.startsWith('oc_') ? it.topicKey.split(':')[0] : '');
                   const groupName = chatId ? groupNameMap.get(chatId) : '';
-                  const isLegacyTitle = typeof it.title === 'string' && /\([0-9a-f]{8}\)$/.test(it.title);
+                  const isLegacyTitle = typeof it.title === 'string' && (
+                    /\([0-9a-f]{8}\)$/.test(it.title)
+                    || /<\/?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s|$|>)/.test(it.title)
+                    || it.title.startsWith('@')
+                  );
                   const displayTitle = (!it.title || isLegacyTitle) && ref?.title ? ref.title : (it.title || it.topicKey);
                   const detail = it.terminalDetail || ref?.previewBotText || null;
                   return h('div', {
