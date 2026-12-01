@@ -67,9 +67,15 @@ export function buildControlCard(state, options = {}) {
     ? `每满 ${config.batchThreshold} 个完成`
     : '全部完成';
 
+  const autoWatchLabel = config.autoWatchMode === 'all'
+    ? '全部群自动打标'
+    : config.autoWatchMode === 'groups'
+      ? `指定 ${(config.autoWatchChatIds ?? []).length} 个群自动打标`
+      : '仅手动打标';
+
   const summaryLines = [
     `**提醒级别**：${LEVEL_NAMES[dutyCtx.level] || dutyCtx.level}　｜　**触发条件**：${modeLabel}`,
-    `**卡住提前叫**：${config.alertOnNeedsYou ? '开启' : '关闭'}　｜　**触发后自动关闭**：${config.autoDisableAfterAlert ? '开启' : '关闭'}`,
+    `**默认打标**：${autoWatchLabel}　｜　**卡住提前叫**：${config.alertOnNeedsYou ? '开启' : '关闭'}`,
     `**已打标话题**：共 ${watchedList.length} 个（进行中 ${workingCount} / 已结束 ${doneCount}）`,
   ];
 
@@ -113,7 +119,7 @@ export function buildControlCard(state, options = {}) {
   const enabledSchedules = (config.schedules ?? []).filter(s => s.enabled);
   if (enabledSchedules.length > 0) {
     const schedText = enabledSchedules
-      .map(s => `${s.name} ${s.start}-${s.end} (${LEVEL_NAMES[s.level] || s.level})`)
+      .map(s => `${s.name} ${s.start === s.end ? '全天 24h' : `${s.start}-${s.end}`} (${LEVEL_NAMES[s.level] || s.level})`)
       .join('；');
     elements.push({
       tag: 'markdown',

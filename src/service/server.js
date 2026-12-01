@@ -203,6 +203,13 @@ async function runPollCycle() {
         method: result?.method || 'unknown',
         error: result?.error || null,
       });
+      if (result?.ok && state.config.autoCleanNotified) {
+        for (const item of itemsSnapshot) {
+          if (state.watched[item.topicKey]?.terminalState) {
+            delete state.watched[item.topicKey];
+          }
+        }
+      }
       state = saveState(state);
       return { alerted: true, evaluation, result };
     }
@@ -316,12 +323,13 @@ async function handleSlashCommand(reqBody) {
     const topicKey = makeTopicKey({ chatId, rootMessageId: anchor });
     const existed = Boolean(state.watched[topicKey]);
     delete state.watched[topicKey];
+    state.ignoredTopics[topicKey] = new Date().toISOString();
     state = saveState(state);
     return {
       status: 200,
       body: {
         schemaVersion: 1,
-        reply: { text: existed ? '已取消当前话题的 Watchman 值守标记。' : '当前话题不在 Watchman 值守清单中。' },
+        reply: { text: existed ? '已取消当前话题的 Watchman 值守标记（不会再被默认打标自动重新加入）。' : '当前话题不在 Watchman 值守清单中（已加入忽略列表）。' },
       },
     };
   }
@@ -331,7 +339,26 @@ async function handleSlashCommand(reqBody) {
     const sub = (tokens[0] || 'status').toLowerCase();
     let notice = '';
 
-    if (sub === 'on') {
+    if (sub === 'group') {
+      const action = (tokens[1] || 'on').toLowerCase();
+      if (!chatId || !/^oc_/.test(chatId)) {
+        notice = '仅群聊支持设置默认打标，请在目标群内发送 `/watchman group on` 或 `off`。';
+      } else if (action === 'off') {
+        state.config.autoWatchChatIds = (state.config.autoWatchChatIds ?? []).filter(id => id !== chatId);
+        state = saveState(state);
+        notice = '已将当前群移出默认打标列表。';
+      } else {
+        const nextSet = new Set(state.config.autoWatchChatIds ?? []);
+        nextSet.add(chatId);
+        state.config.autoWatchChatIds = [...nextSet];
+        if (state.config.autoWatchMode === 'off') {
+          state.config.autoWatchMode = 'groups';
+        }
+        evaluateTick(state, lastObserved.sessions, Date.now());
+        state = saveState(state);
+        notice = `已将当前群加入默认打标列表（当前模式：${state.config.autoWatchMode === 'all' ? '全部群' : `指定 ${state.config.autoWatchChatIds.length} 个群`}），新启动的任务会自动纳入值守。`;
+      }
+    } else if (sub === 'on') {
       const requestedLevel = ALERT_LEVELS.includes(tokens[1]) ? tokens[1] : undefined;
       const exclude = chatId && anchor ? [makeTopicKey({ chatId, rootMessageId: anchor })] : [];
       const snap = enableManualDuty({ level: requestedLevel, autoSnapshot: true, excludeTopicKeys: exclude });
@@ -445,6 +472,7 @@ async function handleCardAction(reqBody) {
     notice = toast.content;
   } else if (actionName === 'watchman:unwatch_topic' && typeof value.topicKey === 'string') {
     delete state.watched[value.topicKey];
+    state.ignoredTopics[value.topicKey] = new Date().toISOString();
     state = saveState(state);
     toast = { type: 'info', content: '已取消该话题打标' };
     notice = toast.content;
@@ -581,7 +609,10 @@ const server = createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const action = body.action || 'add';
       if (action === 'remove') {
-        if (typeof body.topicKey === 'string') delete state.watched[body.topicKey];
+        if (typeof body.topicKey === 'string') {
+          delete state.watched[body.topicKey];
+          state.ignoredTopics[body.topicKey] = new Date().toISOString();
+        }
       } else if (action === 'clear_done') {
         for (const [k, item] of Object.entries(state.watched)) {
           if (item.terminalState) delete state.watched[k];
@@ -618,6 +649,8 @@ const server = createServer(async (req, res) => {
     if (req.method === 'PUT' && pathname === '/api/config') {
       const body = await readJsonBody(req);
       state.config = mergeConfig(state.config, body);
+      await refreshObservation();
+      evaluateTick(state, lastObserved.sessions, Date.now());
       state = saveState(state);
       scheduleNextPoll();
       sendJson(res, 200, buildApiStatePayload());

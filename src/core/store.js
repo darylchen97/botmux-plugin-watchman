@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 
 export const ALERT_LEVELS = Object.freeze(['summary', 'app', 'sms', 'phone']);
 export const TRIGGER_MODES = Object.freeze(['all_done', 'batch_n']);
+export const AUTO_WATCH_MODES = Object.freeze(['off', 'groups', 'all']);
 
 export function resolvePluginHome() {
   if (process.env.BOTMUX_PLUGIN_HOME?.trim()) {
@@ -68,6 +69,9 @@ export function createDefaultConfig() {
     autoRecallBuzzSec: 90,
     deadlineTime: '08:00',
     autoSnapshotOnEmptyWatch: true,
+    autoWatchMode: 'off',
+    autoWatchChatIds: [],
+    autoCleanNotified: false,
     schedules: createDefaultSchedules(),
   };
 }
@@ -86,6 +90,7 @@ export function createDefaultState() {
       windowSnapshots: {},
     },
     watched: {},
+    ignoredTopics: {},
     history: [],
     processedEvents: [],
   };
@@ -124,7 +129,7 @@ export function sanitizeSchedule(raw, index = 0) {
     end: sanitizeTimeHHMM(raw?.end, fallback.end),
     level,
     autoSnapshot: Boolean(raw?.autoSnapshot),
-    maxAlerts: clampInt(raw?.maxAlerts, 1, 1, 10),
+    maxAlerts: clampInt(raw?.maxAlerts, 1, 0, 100),
   };
 }
 
@@ -133,6 +138,9 @@ export function mergeConfig(base, patch = {}) {
   const src = { ...defaults, ...(base ?? {}), ...(patch ?? {}) };
   const monitoredBots = Array.isArray(src.monitoredBots)
     ? [...new Set(src.monitoredBots.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()))]
+    : [];
+  const autoWatchChatIds = Array.isArray(src.autoWatchChatIds)
+    ? [...new Set(src.autoWatchChatIds.filter(x => typeof x === 'string' && /^oc_[A-Za-z0-9_-]+$/.test(x.trim())).map(x => x.trim()))]
     : [];
   const schedules = Array.isArray(src.schedules)
     ? src.schedules.slice(0, 12).map((item, idx) => sanitizeSchedule(item, idx))
@@ -151,10 +159,13 @@ export function mergeConfig(base, patch = {}) {
     alertOnNeedsYou: Boolean(src.alertOnNeedsYou),
     manualLevel: ALERT_LEVELS.includes(src.manualLevel) ? src.manualLevel : 'phone',
     autoDisableAfterAlert: Boolean(src.autoDisableAfterAlert),
-    maxAlertsPerWindow: clampInt(src.maxAlertsPerWindow, defaults.maxAlertsPerWindow, 1, 20),
+    maxAlertsPerWindow: clampInt(src.maxAlertsPerWindow, defaults.maxAlertsPerWindow, 0, 100),
     autoRecallBuzzSec: clampInt(src.autoRecallBuzzSec, defaults.autoRecallBuzzSec, 0, 300),
     deadlineTime: src.deadlineTime === '' ? '' : sanitizeTimeHHMM(src.deadlineTime, defaults.deadlineTime),
     autoSnapshotOnEmptyWatch: Boolean(src.autoSnapshotOnEmptyWatch),
+    autoWatchMode: AUTO_WATCH_MODES.includes(src.autoWatchMode) ? src.autoWatchMode : 'off',
+    autoWatchChatIds,
+    autoCleanNotified: Boolean(src.autoCleanNotified),
     schedules,
   };
 }
@@ -162,6 +173,8 @@ export function mergeConfig(base, patch = {}) {
 export function normalizeState(raw) {
   const defaults = createDefaultState();
   if (!raw || typeof raw !== 'object') return defaults;
+  const rawIgnored = raw.ignoredTopics && typeof raw.ignoredTopics === 'object' ? raw.ignoredTopics : {};
+  const ignoredEntries = Object.entries(rawIgnored).slice(-300);
   return {
     schemaVersion: 1,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : defaults.updatedAt,
@@ -175,6 +188,7 @@ export function normalizeState(raw) {
       windowSnapshots: raw.duty?.windowSnapshots && typeof raw.duty.windowSnapshots === 'object' ? { ...raw.duty.windowSnapshots } : {},
     },
     watched: raw.watched && typeof raw.watched === 'object' ? { ...raw.watched } : {},
+    ignoredTopics: Object.fromEntries(ignoredEntries),
     history: Array.isArray(raw.history) ? raw.history.slice(0, 50) : [],
     processedEvents: Array.isArray(raw.processedEvents) ? raw.processedEvents.slice(-200) : [],
   };

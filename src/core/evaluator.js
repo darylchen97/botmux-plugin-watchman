@@ -31,12 +31,22 @@ export function isScheduleWindowActive(schedule, nowMs = Date.now()) {
   if (!schedule?.enabled) return null;
   const startMins = parseHHMM(schedule.start);
   const endMins = parseHHMM(schedule.end);
-  if (startMins === null || endMins === null || startMins === endMins) return null;
+  if (startMins === null || endMins === null) return null;
 
   const now = new Date(nowMs);
   const day = now.getDay();
   const nowMins = now.getHours() * 60 + now.getMinutes();
   const days = Array.isArray(schedule.days) ? schedule.days : [0, 1, 2, 3, 4, 5, 6];
+
+  // Full 24h window when start === end (e.g. 00:00 -> 00:00)
+  if (startMins === endMins) {
+    if (!days.includes(day)) return null;
+    return {
+      windowKey: `${schedule.id}:${localDateKey(now)}`,
+      schedule,
+      isAllDay: true,
+    };
+  }
 
   if (startMins < endMins) {
     if (!days.includes(day)) return null;
@@ -44,6 +54,7 @@ export function isScheduleWindowActive(schedule, nowMs = Date.now()) {
       return {
         windowKey: `${schedule.id}:${localDateKey(now)}`,
         schedule,
+        isAllDay: false,
       };
     }
     return null;
@@ -55,6 +66,7 @@ export function isScheduleWindowActive(schedule, nowMs = Date.now()) {
     return {
       windowKey: `${schedule.id}:${localDateKey(now)}`,
       schedule,
+      isAllDay: false,
     };
   }
   if (nowMins < endMins) {
@@ -63,6 +75,7 @@ export function isScheduleWindowActive(schedule, nowMs = Date.now()) {
     return {
       windowKey: `${schedule.id}:${localDateKey(yesterday)}`,
       schedule,
+      isAllDay: false,
     };
   }
   return null;
@@ -91,10 +104,11 @@ export function resolveActiveDuty(state, nowMs = Date.now()) {
   for (const sched of config.schedules ?? []) {
     const match = isScheduleWindowActive(sched, nowMs);
     if (match) {
+      const rangeText = match.isAllDay ? '全天 24h' : `${sched.start}-${sched.end}`;
       return {
         active: true,
         source: 'schedule',
-        label: `定时窗口: ${sched.name} (${sched.start}-${sched.end})`,
+        label: `定时窗口: ${sched.name} (${rangeText})`,
         windowKey: match.windowKey,
         scheduleId: sched.id,
         level: sched.level || 'phone',
@@ -209,10 +223,60 @@ export function snapshotWorkingSessions(state, observedSessions, options = {}) {
   return { added, skippedStale };
 }
 
+export function applyAutoWatch(state, observedSessions, nowMs = Date.now()) {
+  const mode = state.config?.autoWatchMode || 'off';
+  if (mode === 'off' || !Array.isArray(observedSessions)) return [];
+
+  const allowedChats = new Set(state.config?.autoWatchChatIds ?? []);
+  const ignored = state.ignoredTopics ?? {};
+  const nowIso = new Date(nowMs).toISOString();
+  const added = [];
+
+  for (const s of observedSessions) {
+    if (!s.isWorking || s.isStaleWorking) continue;
+    if (!isBotAllowed(s.larkAppId, state.config)) continue;
+    if (mode === 'groups' && (!s.chatId || !allowedChats.has(s.chatId))) continue;
+    if (state.watched[s.topicKey]) continue;
+    if (ignored[s.topicKey]) continue;
+
+    const entry = {
+      topicKey: s.topicKey,
+      sessionId: s.sessionId,
+      larkAppId: s.larkAppId,
+      botName: s.botName,
+      chatId: s.chatId,
+      rootMessageId: s.rootMessageId,
+      threadId: s.threadId,
+      feishuThreadLink: s.feishuThreadLink,
+      title: s.title,
+      previewUserText: s.previewUserText ?? null,
+      previewBotText: s.previewBotText ?? null,
+      priority: 'normal',
+      addedAt: nowIso,
+      addedBy: mode === 'groups' ? 'auto-group' : 'auto-all',
+      source: 'auto-watch',
+      everSeenWorking: true,
+      lastTurn: s.turn,
+      lastTaskKind: s.taskKind,
+      nonWorkingStreak: 0,
+      terminalState: null,
+      terminalAt: null,
+      terminalDetail: null,
+      notifiedAt: null,
+    };
+    state.watched[s.topicKey] = entry;
+    added.push(entry);
+  }
+  return added;
+}
+
 export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
   const dutyCtx = resolveActiveDuty(state, nowMs);
   const nowIso = new Date(nowMs).toISOString();
   const debounce = Math.max(1, state.config.debouncePolls ?? 2);
+
+  // Continuous default auto-tagging for newly started working sessions (per-group or global)
+  applyAutoWatch(state, observedSessions, nowMs);
 
   // If a scheduled window with autoSnapshot just became active and has no watched items yet
   if (
@@ -300,7 +364,8 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
     return { dutyCtx, shouldAlert: false, reason: 'duty_inactive', itemsToNotify: [] };
   }
 
-  if (dutyCtx.alertsSent >= dutyCtx.maxAlerts) {
+  // maxAlerts === 0 means unlimited alerts within this window
+  if (dutyCtx.maxAlerts > 0 && dutyCtx.alertsSent >= dutyCtx.maxAlerts) {
     return { dutyCtx, shouldAlert: false, reason: 'max_alerts_reached', itemsToNotify: [] };
   }
 
@@ -411,6 +476,9 @@ export function upsertWatchedTopic(state, params) {
     terminalDetail: existing?.terminalDetail ?? null,
     notifiedAt: existing?.notifiedAt ?? null,
   };
+  if (state.ignoredTopics && state.ignoredTopics[topicKey]) {
+    delete state.ignoredTopics[topicKey];
+  }
   state.watched[topicKey] = entry;
   return entry;
 }

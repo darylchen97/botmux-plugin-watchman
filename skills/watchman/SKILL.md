@@ -31,8 +31,9 @@ botmux watchman:watch <sessionId> --high
 botmux watchman:unwatch
 botmux watchman:unwatch --clear-done
 
-# 查看/修改配置（如通知 Bot、接收人、批量阈值、自动撤回秒数）
+# 查看/修改配置（如默认自动打标、按群加入/移出、通知 Bot、自动清理已通知）
 botmux watchman:config
+botmux watchman:config --auto-watch groups --add-group <oc_xxx> --auto-clean true
 botmux watchman:config --mode batch_n --batch 5 --level phone --recall-sec 90
 
 # 查看最近提醒记录

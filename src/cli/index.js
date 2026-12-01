@@ -167,9 +167,10 @@ export default {
   },
 
   'watchman:config': {
-    description: '查看或更新 Watchman 配置（如 --notify-bot cli_xxx --notify-user ou_xxx --mode all_done|batch_n --batch 5）。',
+    description: '查看或更新 Watchman 配置（支持 --auto-watch off|groups|all --add-group oc_xxx --remove-group oc_xxx --auto-clean true|false 等）。',
     async run(ctx) {
       const { flags } = parseFlagArgs(ctx.args);
+      const current = loadState().config;
       const patch = {};
       if (typeof flags['notify-bot'] === 'string') patch.notifyBotAppId = flags['notify-bot'];
       if (typeof flags['notify-user'] === 'string') patch.notifyUserOpenId = flags['notify-user'];
@@ -179,6 +180,17 @@ export default {
       if (typeof flags.level === 'string') patch.manualLevel = flags.level;
       if (flags['recall-sec'] !== undefined) patch.autoRecallBuzzSec = Number(flags['recall-sec']);
       if (typeof flags.deadline === 'string') patch.deadlineTime = flags.deadline;
+      if (typeof flags['auto-watch'] === 'string') patch.autoWatchMode = flags['auto-watch'];
+      if (flags['auto-clean'] !== undefined) patch.autoCleanNotified = String(flags['auto-clean']) !== 'false';
+      if (typeof flags['add-group'] === 'string') {
+        const set = new Set(current.autoWatchChatIds ?? []);
+        set.add(flags['add-group']);
+        patch.autoWatchChatIds = [...set];
+        if (!patch.autoWatchMode && current.autoWatchMode === 'off') patch.autoWatchMode = 'groups';
+      }
+      if (typeof flags['remove-group'] === 'string') {
+        patch.autoWatchChatIds = (current.autoWatchChatIds ?? []).filter(id => id !== flags['remove-group']);
+      }
 
       if (Object.keys(patch).length === 0) {
         return JSON.stringify({ ok: true, config: loadState().config }, null, 2);

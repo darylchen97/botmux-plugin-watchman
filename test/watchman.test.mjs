@@ -73,6 +73,47 @@ test('isScheduleWindowActive handles daytime and overnight windows accurately', 
   // Wednesday 02:15 local -> inactive (Tuesday not in days)
   const wedEarly = new Date(2026, 11, 2, 2, 15).getTime();
   assert.equal(isScheduleWindowActive(night, wedEarly), null);
+
+  // All-day 24h window (00:00 -> 00:00)
+  const allDay = { id: 'allday', enabled: true, days: [1], start: '00:00', end: '00:00', level: 'phone', maxAlerts: 0 };
+  assert.equal(isScheduleWindowActive(allDay, new Date(2026, 10, 30, 14, 0).getTime())?.isAllDay, true);
+  assert.equal(isScheduleWindowActive(allDay, new Date(2026, 11, 1, 14, 0).getTime()), null);
+});
+
+test('autoWatchMode tags matching groups/all without resurrecting manually unwatched topics', () => {
+  const now = Date.now();
+  const state = createDefaultState();
+  state.config.autoWatchMode = 'groups';
+  state.config.autoWatchChatIds = ['oc_groupA'];
+  state.config.debouncePolls = 1;
+  state.config.schedules = [
+    { id: 'allday', name: '全天', enabled: true, days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', level: 'phone', autoSnapshot: false, maxAlerts: 0 },
+  ];
+
+  const sessions = [
+    { topicKey: 'oc_groupA:om_1', sessionId: 's1', chatId: 'oc_groupA', rootMessageId: 'om_1', larkAppId: 'cli_1', botName: '1300 GS', isWorking: true, isStaleWorking: false, turn: 'working', taskKind: 'working', title: '群A任务1' },
+    { topicKey: 'oc_groupB:om_2', sessionId: 's2', chatId: 'oc_groupB', rootMessageId: 'om_2', larkAppId: 'cli_1', botName: '1300 GS', isWorking: true, isStaleWorking: false, turn: 'working', taskKind: 'working', title: '群B任务2' },
+    { topicKey: 'oc_groupA:om_3', sessionId: 's3', chatId: 'oc_groupA', rootMessageId: 'om_3', larkAppId: 'cli_1', botName: '1300 GS', isWorking: true, isStaleWorking: false, turn: 'working', taskKind: 'working', title: '群A已忽略任务' },
+  ];
+  state.ignoredTopics['oc_groupA:om_3'] = new Date(now).toISOString();
+
+  const tick1 = evaluateTick(state, sessions, now);
+  assert.equal(tick1.dutyCtx.active, true);
+  assert.equal(tick1.dutyCtx.maxAlerts, 0);
+  assert.ok(state.watched['oc_groupA:om_1']);
+  assert.equal(state.watched['oc_groupB:om_2'], undefined);
+  assert.equal(state.watched['oc_groupA:om_3'], undefined);
+
+  // Even after 25 alerts already sent, maxAlerts=0 allows continued alerts
+  state.duty.windowAlerts[tick1.dutyCtx.windowKey] = 25;
+  const tick2 = evaluateTick(state, [
+    { ...sessions[0], isWorking: false, turn: 'idle', taskKind: 'idle' },
+  ], now + 60_000);
+  assert.equal(tick2.shouldAlert, true);
+
+  // Explicit manual watch clears ignoredTopics
+  upsertWatchedTopic(state, { chatId: 'oc_groupA', rootMessageId: 'om_3', sessionId: 's3', title: '手动加回' });
+  assert.equal(state.ignoredTopics['oc_groupA:om_3'], undefined);
 });
 
 test('snapshotWorkingSessions skips stale working sessions (>6h)', () => {

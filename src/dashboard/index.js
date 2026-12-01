@@ -36,6 +36,9 @@ export default function WatchmanDashboard({ api }) {
 
   const [data, setData] = useState(null);
   const [configDraft, setConfigDraft] = useState(null);
+  const [groupList, setGroupList] = useState([]);
+  const [groupSearch, setGroupSearch] = useState('');
+  const [manualChatId, setManualChatId] = useState('');
   const [tab, setTab] = useState('sessions');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -48,6 +51,19 @@ export default function WatchmanDashboard({ api }) {
     if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
     return json;
   }, [api]);
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const res = await fetch('/api/groups?view=names', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const json = await res.json().catch(() => null);
+      if (Array.isArray(json?.chats)) {
+        setGroupList(json.chats.filter(c => typeof c?.chatId === 'string' && c.chatId.startsWith('oc_')));
+      }
+    } catch {
+      // optional enrichment
+    }
+  }, []);
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -65,9 +81,10 @@ export default function WatchmanDashboard({ api }) {
 
   useEffect(() => {
     void load();
+    void loadGroups();
     const timer = setInterval(() => void load(true), 15000);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, loadGroups]);
 
   const runAction = async (fn, successMsg) => {
     setBusy(true);
@@ -127,6 +144,37 @@ export default function WatchmanDashboard({ api }) {
   const sessions = data?.observed?.sessions ?? [];
   const bots = data?.observed?.bots ?? [];
   const history = state?.history ?? [];
+
+  // Build chatId -> displayName map from Botmux /api/groups?view=names + active sessions
+  const groupNameMap = new Map();
+  for (const g of groupList) {
+    if (g.chatId) groupNameMap.set(g.chatId, g.name || g.chatId);
+  }
+  const activeChatIds = new Set();
+  for (const s of sessions) {
+    if (s.chatId && s.chatId.startsWith('oc_')) {
+      activeChatIds.add(s.chatId);
+      if (!groupNameMap.has(s.chatId)) groupNameMap.set(s.chatId, s.chatId);
+    }
+  }
+  for (const cid of configDraft?.autoWatchChatIds ?? []) {
+    if (!groupNameMap.has(cid)) groupNameMap.set(cid, cid);
+  }
+  const sortedGroups = [...groupNameMap.entries()]
+    .map(([chatId, name]) => ({
+      chatId,
+      name,
+      hasActive: activeChatIds.has(chatId),
+      selected: (configDraft?.autoWatchChatIds ?? []).includes(chatId),
+    }))
+    .filter(g => !groupSearch.trim()
+      || g.name.toLowerCase().includes(groupSearch.trim().toLowerCase())
+      || g.chatId.toLowerCase().includes(groupSearch.trim().toLowerCase()))
+    .sort((a, b) => {
+      if (a.selected !== b.selected) return a.selected ? -1 : 1;
+      if (a.hasActive !== b.hasActive) return a.hasActive ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
 
   const renderBadge = (badge) => h('span', {
     style: {
@@ -245,7 +293,9 @@ export default function WatchmanDashboard({ api }) {
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                   renderBadge(statusBadge(item)),
                   item.priority === 'high' ? renderBadge({ text: '🔥 高优', bg: '#ef444422', color: '#ef4444' }) : null,
-                  h('span', { style: { fontSize: 12, opacity: 0.75 } }, item.botName || item.larkAppId || 'bot'),
+                  item.source === 'auto-watch' ? renderBadge({ text: '自动打标', bg: '#8b5cf622', color: '#8b5cf6' }) : null,
+                  h('span', { style: { fontSize: 12, opacity: 0.75 } },
+                    `${item.botName || item.larkAppId || 'bot'}${item.chatId && groupNameMap.get(item.chatId) ? ` · ${groupNameMap.get(item.chatId)}` : ''}`),
                   item.feishuThreadLink
                     ? h('a', { href: item.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, item.title)
                     : h('span', { style: { fontWeight: 600 } }, item.title),
@@ -308,7 +358,8 @@ export default function WatchmanDashboard({ api }) {
                 h('div', { style: { minWidth: 0 } },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                     renderBadge(statusBadge(s)),
-                    h('span', { style: { fontSize: 12, opacity: 0.75 } }, `${s.botName} · ${s.cliId} · 耗时 ${fmtDuration(s.elapsedSeconds)}`),
+                    h('span', { style: { fontSize: 12, opacity: 0.75 } },
+                      `${s.botName}${s.chatId && groupNameMap.get(s.chatId) ? ` · ${groupNameMap.get(s.chatId)}` : ''} · 耗时 ${fmtDuration(s.elapsedSeconds)}`),
                     s.feishuThreadLink
                       ? h('a', { href: s.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, s.title)
                       : h('span', { style: { fontWeight: 600 } }, s.title),
@@ -439,7 +490,100 @@ export default function WatchmanDashboard({ api }) {
             }),
             '无打标时开启值守自动快照当前在跑任务',
           ),
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(configDraft.autoCleanNotified),
+              onChange: e => setConfigDraft({ ...configDraft, autoCleanNotified: e.target.checked }),
+            }),
+            '通知送达后自动移出已结束话题（保留历史记录）',
+          ),
         ),
+      ),
+
+      h('div', { style: cardStyle },
+        h('strong', { style: { display: 'block', marginBottom: 10 } }, '默认自动打标（持续纳新）'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 } },
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+            '默认打标模式',
+            h('select', {
+              style: inputStyle,
+              value: configDraft.autoWatchMode || 'off',
+              onChange: e => setConfigDraft({ ...configDraft, autoWatchMode: e.target.value }),
+            },
+              h('option', { value: 'off' }, '关闭（仅手动 /watch 或快照）'),
+              h('option', { value: 'groups' }, '指定群内新话题默认打标（推荐）'),
+              h('option', { value: 'all' }, '全部群新话题默认打标'),
+            ),
+          ),
+          h('span', { style: { fontSize: 12, opacity: 0.72 } },
+            '命中群内新启动的非僵尸任务会自动加入清单；手动取消打标的话题不会重复复活。也可在群内发 /watchman group on 快捷加入。'),
+        ),
+        (configDraft.autoWatchMode || 'off') === 'groups' ? h('div', { style: { display: 'grid', gap: 10 } },
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
+            h('input', {
+              style: { ...inputStyle, minWidth: 220 },
+              placeholder: '搜索群名或 oc_xxx…',
+              value: groupSearch,
+              onChange: e => setGroupSearch(e.target.value),
+            }),
+            h('input', {
+              style: { ...inputStyle, minWidth: 220 },
+              placeholder: '手动添加群 ID（oc_xxx）',
+              value: manualChatId,
+              onChange: e => setManualChatId(e.target.value),
+            }),
+            h('button', {
+              type: 'button',
+              style: btnStyle('default'),
+              onClick: () => {
+                const cid = manualChatId.trim();
+                if (!/^oc_[A-Za-z0-9_-]+$/.test(cid)) {
+                  setError('请输入有效的群 ID（以 oc_ 开头）');
+                  return;
+                }
+                const set = new Set(configDraft.autoWatchChatIds ?? []);
+                set.add(cid);
+                setConfigDraft({ ...configDraft, autoWatchChatIds: [...set] });
+                setManualChatId('');
+                setError('');
+              },
+            }, '+ 添加群 ID'),
+          ),
+          h('div', {
+            style: {
+              maxHeight: 240, overflowY: 'auto', display: 'grid', gap: 6,
+              padding: 8, borderRadius: 8, border: '1px solid var(--border-color, rgba(128,128,128,0.22))',
+            },
+          },
+            sortedGroups.length === 0
+              ? h('div', { style: { fontSize: 12, opacity: 0.7 } }, '暂无可选群聊，可直接输入 oc_xxx 或在目标群里发送 /watchman group on。')
+              : sortedGroups.map(g => h('label', {
+                key: g.chatId,
+                style: {
+                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                  padding: '6px 8px', borderRadius: 6, cursor: 'pointer',
+                  background: g.selected ? 'rgba(37, 99, 235, 0.1)' : 'transparent',
+                  fontSize: 13,
+                },
+              },
+                h('span', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: g.selected,
+                    onChange: e => {
+                      const set = new Set(configDraft.autoWatchChatIds ?? []);
+                      if (e.target.checked) set.add(g.chatId); else set.delete(g.chatId);
+                      setConfigDraft({ ...configDraft, autoWatchChatIds: [...set] });
+                    },
+                  }),
+                  h('strong', null, g.name),
+                  g.hasActive ? renderBadge({ text: '有活跃会话', bg: '#16a34a22', color: '#16a34a' }) : null,
+                ),
+                h('code', { style: { fontSize: 11, opacity: 0.65 } }, g.chatId),
+              )),
+          ),
+        ) : null,
       ),
 
       h('div', { style: cardStyle },
@@ -512,6 +656,15 @@ export default function WatchmanDashboard({ api }) {
                 setConfigDraft({ ...configDraft, schedules: next });
               },
             }),
+            h('button', {
+              type: 'button',
+              style: btnStyle(sched.start === sched.end ? 'primary' : 'default'),
+              onClick: () => {
+                const next = [...configDraft.schedules];
+                next[idx] = { ...sched, start: '00:00', end: '00:00' };
+                setConfigDraft({ ...configDraft, schedules: next });
+              },
+            }, '全天 24h'),
             h('select', {
               style: inputStyle,
               value: sched.level,
@@ -522,10 +675,10 @@ export default function WatchmanDashboard({ api }) {
               },
             }, LEVELS.map(l => h('option', { key: l.value, value: l.value }, l.label))),
             h('label', { style: { fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 } },
-              '上限',
+              '上限(0=不限)',
               h('input', {
-                type: 'number', min: 1, max: 10,
-                style: { ...inputStyle, width: 56 },
+                type: 'number', min: 0, max: 100,
+                style: { ...inputStyle, width: 58 },
                 value: sched.maxAlerts ?? 1,
                 onChange: e => {
                   const next = [...configDraft.schedules];
