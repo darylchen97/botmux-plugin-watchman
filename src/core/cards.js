@@ -17,7 +17,10 @@ function itemStatusTag(item) {
   if (item.terminalState === 'needs_you') return '⚠️ 待处理';
   if (item.terminalState === 'interrupted') return '❌ 中断';
   if (item.terminalState === 'closed') return '☑️ 已关闭';
-  if (item.lastTurn === 'working' || item.lastTaskKind === 'working') return '🔄 运行中';
+  if (item.lastTurn === 'working' || item.lastTaskKind === 'working') {
+    return item.isStaleWorking ? '🟠 长挂疑似僵尸' : '🔄 运行中';
+  }
+  if (!item.everSeenWorking) return '💤 待新轮次';
   return '⏳ 追踪中';
 }
 

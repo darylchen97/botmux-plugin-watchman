@@ -34,7 +34,7 @@ export function formatSummaryText({ reason, level, itemsToNotify, allTracked, du
   const doneCount = itemsToNotify.length;
   const titleReason = REASON_LABELS[reason] || reason;
   const lines = [
-    `【Watchman 值守提醒】${titleReason}（本次 ${doneCount} 项 / 共追踪 ${total} 项）`,
+    `【Watchman 值守提醒】${titleReason}（本次触发 ${doneCount} 项 / 清单共 ${total} 项）`,
     `值守来源：${dutyCtx?.label || 'Watchman'} ｜ 提醒级别：${LEVEL_LABELS[level] || level}`,
     '',
   ];
@@ -56,7 +56,11 @@ export function formatBuzzShortText({ reason, itemsToNotify, allTracked }) {
   const total = allTracked?.length ?? itemsToNotify.length;
   const doneCount = itemsToNotify.length;
   const titleReason = REASON_LABELS[reason] || '任务状态更新';
-  return `【Watchman 提醒】${titleReason}（${doneCount}/${total}），详细汇总与话题直达链接已私聊发送，请查看飞书消息。`;
+  if (doneCount === 1 && itemsToNotify[0]?.title) {
+    const shortTitle = String(itemsToNotify[0].title).slice(0, 36);
+    return `【Watchman 提醒】${titleReason}：${shortTitle}（本次 1 项 / 共 ${total} 项），详情与直达链接已私聊发送。`;
+  }
+  return `【Watchman 提醒】${titleReason}（本次 ${doneCount} 项 / 共 ${total} 项），详细汇总与话题直达链接已私聊发送，请查看飞书消息。`;
 }
 
 export function runBotmuxCommand(bin, args, { timeoutMs = 30_000 } = {}) {

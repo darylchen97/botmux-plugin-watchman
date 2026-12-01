@@ -277,7 +277,65 @@ test('evaluateTick enforces debounce, all_done, batch_n, and needs_you early ale
   });
   assert.match(summary, /Task 1/);
   assert.match(summary, /Task 2/);
-  assert.match(formatBuzzShortText({ reason: res.reason, itemsToNotify: res.itemsToNotify, allTracked: res.allTracked }), /2\/2/);
+  assert.match(formatBuzzShortText({ reason: res.reason, itemsToNotify: res.itemsToNotify, allTracked: res.allTracked }), /本次 2 项/);
+});
+
+test('evaluateTick ignores pre-existing backlog before window activation and already-idle newly tagged topics', () => {
+  const baseMs = new Date(2026, 11, 1, 22, 0, 0).getTime();
+  const state = createDefaultState();
+  state.config.triggerMode = 'batch_n';
+  state.config.batchThreshold = 1;
+  state.config.debouncePolls = 1;
+  state.config.schedules = [
+    { id: 'day', name: '全天值守', enabled: true, days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', level: 'app', autoSnapshot: false, maxAlerts: 0 },
+  ];
+
+  // 1) Backlog item that already completed 1 hour BEFORE the window activated
+  const oldDone = upsertWatchedTopic(state, {
+    sessionId: 's-old', chatId: 'oc_1', rootMessageId: 'om_old', larkAppId: 'cli_1', botName: '1300 GS', title: '旧已完成任务', isWorking: true,
+  });
+  oldDone.terminalState = 'completed';
+  oldDone.terminalAt = new Date(baseMs - 3600_000).toISOString();
+
+  // 2) Newly tagged session that is ALREADY idle (never seen working yet)
+  upsertWatchedTopic(state, {
+    sessionId: 's-idle', chatId: 'oc_1', rootMessageId: 'om_idle', larkAppId: 'cli_1', botName: '1300 GS', title: '空闲新打标话题', isWorking: false, turn: 'idle', taskKind: 'idle',
+  });
+
+  // 3) Currently working task
+  upsertWatchedTopic(state, {
+    sessionId: 's-new', chatId: 'oc_1', rootMessageId: 'om_new', larkAppId: 'cli_1', botName: '1300 GS', title: '正在跑的新任务', isWorking: true, turn: 'working', taskKind: 'working',
+  });
+
+  const makeSessions = (newWorking, idleWorking = false) => [
+    { topicKey: 'oc_1:om_old', sessionId: 's-old', chatId: 'oc_1', rootMessageId: 'om_old', larkAppId: 'cli_1', botName: '1300 GS', isWorking: false, turn: 'idle', taskKind: 'idle', title: '旧已完成任务' },
+    { topicKey: 'oc_1:om_idle', sessionId: 's-idle', chatId: 'oc_1', rootMessageId: 'om_idle', larkAppId: 'cli_1', botName: '1300 GS', isWorking: idleWorking, turn: idleWorking ? 'working' : 'idle', taskKind: idleWorking ? 'working' : 'idle', title: '空闲新打标话题' },
+    { topicKey: 'oc_1:om_new', sessionId: 's-new', chatId: 'oc_1', rootMessageId: 'om_new', larkAppId: 'cli_1', botName: '1300 GS', isWorking: newWorking, turn: newWorking ? 'working' : 'idle', taskKind: newWorking ? 'working' : 'idle', title: '正在跑的新任务' },
+  ];
+
+  // Tick 1 at window activation: old backlog must NOT fire, already-idle topic must NOT become completed
+  const tick1 = evaluateTick(state, makeSessions(true, false), baseMs);
+  assert.equal(tick1.shouldAlert, false);
+  assert.equal(state.watched['oc_1:om_idle'].terminalState, null);
+  assert.ok(state.duty.windowActivatedAt['day:2026-12-01']);
+
+  // Tick 2: s-new finishes -> ONLY s-new (1 item) triggers, NOT oldDone!
+  const tick2 = evaluateTick(state, makeSessions(false, false), baseMs + 30_000);
+  assert.equal(tick2.shouldAlert, true);
+  assert.equal(tick2.itemsToNotify.length, 1);
+  assert.equal(tick2.itemsToNotify[0].topicKey, 'oc_1:om_new');
+  state.watched['oc_1:om_new'].notifiedAt = new Date(baseMs + 30_000).toISOString();
+
+  // Tick 3: s-idle finally starts a real turn
+  const tick3 = evaluateTick(state, makeSessions(false, true), baseMs + 60_000);
+  assert.equal(tick3.shouldAlert, false);
+  assert.equal(state.watched['oc_1:om_idle'].everSeenWorking, true);
+
+  // Tick 4: s-idle finishes its new turn -> NOW triggers ONLY s-idle (1 item)
+  const tick4 = evaluateTick(state, makeSessions(false, false), baseMs + 90_000);
+  assert.equal(tick4.shouldAlert, true);
+  assert.equal(tick4.itemsToNotify.length, 1);
+  assert.equal(tick4.itemsToNotify[0].topicKey, 'oc_1:om_idle');
 });
 
 test('dispatchNotification sends permanent summary then zero-token urgent buzz with recall-after', async () => {

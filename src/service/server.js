@@ -14,6 +14,7 @@ import {
   computeNextDeadlineIso,
   evaluateTick,
   findObservedSession,
+  isScheduleWindowActive,
   resolveActiveDuty,
   snapshotWorkingSessions,
   upsertWatchedTopic,
@@ -204,7 +205,11 @@ async function runPollCycle() {
           topicKey: i.topicKey,
           title: i.title,
           botName: i.botName,
+          larkAppId: i.larkAppId || '',
+          chatId: i.chatId || '',
+          feishuThreadLink: i.feishuThreadLink || null,
           terminalState: i.terminalState,
+          terminalDetail: i.terminalDetail || i.previewBotText || null,
         })),
         ok: Boolean(result?.ok),
         method: result?.method || 'unknown',
@@ -644,6 +649,8 @@ const server = createServer(async (req, res) => {
           title: body.title || live?.title || '手动标记话题',
           priority: body.priority === 'high' ? 'high' : 'normal',
           isWorking: live?.isWorking ?? true,
+          isStaleWorking: Boolean(live?.isStaleWorking),
+          elapsedSeconds: live?.elapsedSeconds ?? null,
           turn: live?.turn ?? 'unknown',
           taskKind: live?.taskKind ?? 'unknown',
           source: 'dashboard',
@@ -657,9 +664,23 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'PUT' && pathname === '/api/config') {
       const body = await readJsonBody(req);
+      const prevSchedules = new Map((state.config.schedules ?? []).map(s => [s.id, s]));
       state.config = mergeConfig(state.config, body);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      if (!state.duty.windowActivatedAt) state.duty.windowActivatedAt = {};
+      for (const sched of state.config.schedules ?? []) {
+        const prev = prevSchedules.get(sched.id);
+        const justEnabled = sched.enabled && (!prev || !prev.enabled || prev.start !== sched.start || prev.end !== sched.end);
+        if (justEnabled) {
+          const match = isScheduleWindowActive(sched, nowMs);
+          if (match) {
+            state.duty.windowActivatedAt[match.windowKey] = nowIso;
+          }
+        }
+      }
       await refreshObservation();
-      evaluateTick(state, lastObserved.sessions, Date.now(), { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
+      evaluateTick(state, lastObserved.sessions, nowMs, { onlineBotAppIds: onlineBotAppIdsFrom(lastObserved) });
       state = saveState(state);
       scheduleNextPoll();
       sendJson(res, 200, buildApiStatePayload());
@@ -699,7 +720,16 @@ const server = createServer(async (req, res) => {
         source: 'test',
         windowKey: null,
         itemCount: 1,
-        items: [{ topicKey: sampleItem.topicKey, title: sampleItem.title, botName: sampleItem.botName, terminalState: sampleItem.terminalState }],
+        items: [{
+          topicKey: sampleItem.topicKey,
+          title: sampleItem.title,
+          botName: sampleItem.botName,
+          larkAppId: sampleItem.larkAppId || '',
+          chatId: sampleItem.chatId || '',
+          feishuThreadLink: sampleItem.feishuThreadLink || null,
+          terminalState: sampleItem.terminalState,
+          terminalDetail: sampleItem.terminalDetail || sampleItem.previewBotText || null,
+        }],
         ok: Boolean(result?.ok),
         method: result?.method || 'unknown',
         error: result?.error || null,

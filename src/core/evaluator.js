@@ -92,6 +92,7 @@ export function resolveActiveDuty(state, nowMs = Date.now()) {
       source: 'manual',
       label: '手动值守中',
       windowKey: 'manual',
+      activatedAt: duty.manualEnabledAt || null,
       level: config.manualLevel || 'phone',
       maxAlerts: config.autoDisableAfterAlert ? 1 : config.maxAlertsPerWindow,
       alertsSent: duty.manualAlertsSent ?? 0,
@@ -111,6 +112,7 @@ export function resolveActiveDuty(state, nowMs = Date.now()) {
         label: `定时窗口: ${sched.name} (${rangeText})`,
         windowKey: match.windowKey,
         scheduleId: sched.id,
+        activatedAt: duty.windowActivatedAt?.[match.windowKey] || null,
         level: sched.level || 'phone',
         maxAlerts: sched.maxAlerts ?? config.maxAlertsPerWindow,
         alertsSent: duty.windowAlerts?.[match.windowKey] ?? 0,
@@ -126,6 +128,7 @@ export function resolveActiveDuty(state, nowMs = Date.now()) {
     source: 'idle',
     label: '待机（未开启值守）',
     windowKey: null,
+    activatedAt: null,
     level: config.manualLevel || 'phone',
     maxAlerts: config.maxAlertsPerWindow,
     alertsSent: 0,
@@ -283,6 +286,21 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
   // Continuous default auto-tagging for newly started working sessions (per-group or global)
   applyAutoWatch(state, observedSessions, nowMs);
 
+  // Record the exact timestamp when the current duty window activated so pre-existing
+  // historical completions from before this window do not burst-fire as false alerts.
+  if (dutyCtx.active) {
+    if (dutyCtx.source === 'manual') {
+      if (!state.duty.manualEnabledAt) state.duty.manualEnabledAt = nowIso;
+      dutyCtx.activatedAt = state.duty.manualEnabledAt;
+    } else if (dutyCtx.source === 'schedule' && dutyCtx.windowKey) {
+      if (!state.duty.windowActivatedAt) state.duty.windowActivatedAt = {};
+      if (!state.duty.windowActivatedAt[dutyCtx.windowKey]) {
+        state.duty.windowActivatedAt[dutyCtx.windowKey] = nowIso;
+      }
+      dutyCtx.activatedAt = state.duty.windowActivatedAt[dutyCtx.windowKey];
+    }
+  }
+
   // If a scheduled window with autoSnapshot just became active and has no watched items yet
   if (
     dutyCtx.active
@@ -322,6 +340,8 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
       }
       item.lastTurn = live.turn;
       item.lastTaskKind = live.taskKind;
+      item.isStaleWorking = Boolean(live.isStaleWorking);
+      item.elapsedSeconds = Number.isFinite(live.elapsedSeconds) ? live.elapsedSeconds : null;
       item.missingStreak = 0;
 
       if (live.closed || live.liveness === 'closed' || live.taskKind === 'closed') {
@@ -351,6 +371,12 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
         if (terminal) {
           // Urgent attention states (`needs_you` / `interrupted`) trigger immediately without waiting for debounce
           const immediate = terminal.state === 'needs_you' || terminal.state === 'interrupted';
+          // If a user tagged an already-idle topic that has not started a new turn yet,
+          // keep it waiting instead of falsely firing a `completed` alert.
+          if (terminal.state === 'completed' && !item.everSeenWorking) {
+            item.nonWorkingStreak = 0;
+            continue;
+          }
           item.nonWorkingStreak = (item.nonWorkingStreak ?? 0) + 1;
           if (immediate || item.nonWorkingStreak >= debounce) {
             if (!item.terminalState) {
@@ -381,6 +407,7 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
         if (needsFinalAlert) {
           item.lastTurn = 'closed';
           item.lastTaskKind = 'closed';
+          item.isStaleWorking = false;
           item.terminalState = 'closed';
           item.terminalAt = item.terminalAt || nowIso;
           item.terminalDetail = '会话已关闭或离开活跃列表';
@@ -407,10 +434,19 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
   }
 
   const monitoredItems = watchedEntries.filter(item => !item.larkAppId || isBotAllowed(item.larkAppId, state.config));
+  const activatedAtMs = dutyCtx.activatedAt ? Date.parse(dutyCtx.activatedAt) : NaN;
+  const isEligibleForWindow = (item) => {
+    if (!item.terminalState || item.notifiedAt) return false;
+    if (Number.isFinite(activatedAtMs) && item.terminalAt) {
+      const termMs = Date.parse(item.terminalAt);
+      if (Number.isFinite(termMs) && termMs < activatedAtMs) return false;
+    }
+    return true;
+  };
 
   // Deadline conclusion for manual duty
   if (dutyCtx.deadlineReached) {
-    const unnotified = monitoredItems.filter(item => item.terminalState && !item.notifiedAt);
+    const unnotified = monitoredItems.filter(isEligibleForWindow);
     state.duty.manualEnabled = false;
     state.duty.manualDeadlineAt = null;
     if (unnotified.length > 0 || monitoredItems.length > 0) {
@@ -430,12 +466,12 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
     return { dutyCtx, shouldAlert: false, reason: 'no_watched_items', itemsToNotify: [] };
   }
 
-  const unnotifiedTerminal = monitoredItems.filter(item => item.terminalState && !item.notifiedAt);
+  const unnotifiedTerminal = monitoredItems.filter(isEligibleForWindow);
   if (unnotifiedTerminal.length === 0) {
     return { dutyCtx, shouldAlert: false, reason: 'none_finished', itemsToNotify: [] };
   }
 
-  const stillWorking = monitoredItems.filter(item => !item.terminalState);
+  const stillWorking = monitoredItems.filter(item => !item.terminalState && item.everSeenWorking);
   const urgentBlocked = unnotifiedTerminal.filter(
     item => item.terminalState === 'needs_you' || item.terminalState === 'interrupted',
   );
@@ -507,6 +543,8 @@ export function upsertWatchedTopic(state, params) {
     everSeenWorking: existing?.everSeenWorking ?? Boolean(params.isWorking),
     lastTurn: params.turn ?? existing?.lastTurn ?? 'unknown',
     lastTaskKind: params.taskKind ?? existing?.lastTaskKind ?? 'unknown',
+    isStaleWorking: params.isStaleWorking ?? existing?.isStaleWorking ?? false,
+    elapsedSeconds: params.elapsedSeconds ?? existing?.elapsedSeconds ?? null,
     nonWorkingStreak: existing?.nonWorkingStreak ?? 0,
     terminalState: existing?.terminalState ?? null,
     terminalAt: existing?.terminalAt ?? null,

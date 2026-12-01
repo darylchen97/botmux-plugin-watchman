@@ -5,6 +5,21 @@ const LEVELS = [
   { value: 'phone', label: '电话加急' },
 ];
 
+const LEVEL_LABEL_MAP = {
+  summary: '飞书汇总',
+  app: '应用内加急',
+  sms: '短信加急',
+  phone: '电话加急',
+};
+
+const REASON_LABEL_MAP = {
+  all_done: '全部完成',
+  batch_threshold_reached: '满阈值触发',
+  needs_you_early: '待人工介入',
+  deadline_reached: '截止收口',
+  manual_test: '手动测试',
+};
+
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 
 function statusBadge(item) {
@@ -16,6 +31,9 @@ function statusBadge(item) {
     return item.isStaleWorking
       ? { text: '长挂疑似僵尸', bg: '#ea580c22', color: '#ea580c' }
       : { text: '运行中', bg: '#2563eb22', color: '#2563eb' };
+  }
+  if (item.everSeenWorking === false) {
+    return { text: '空闲 · 待新轮次', bg: '#64748b22', color: '#64748b' };
   }
   return { text: '空闲', bg: '#64748b22', color: '#64748b' };
 }
@@ -39,6 +57,7 @@ export default function WatchmanDashboard({ api }) {
   const [groupList, setGroupList] = useState([]);
   const [groupSearch, setGroupSearch] = useState('');
   const [manualChatId, setManualChatId] = useState('');
+  const [onlyUnwatched, setOnlyUnwatched] = useState(false);
   const [tab, setTab] = useState('sessions');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -140,10 +159,39 @@ export default function WatchmanDashboard({ api }) {
   const state = data?.state;
   const dutyCtx = data?.dutyCtx;
   const watchedMap = state?.watched ?? {};
-  const watchedList = Object.values(watchedMap);
   const sessions = data?.observed?.sessions ?? [];
+  const liveSessionMap = new Map(sessions.map(s => [s.topicKey, s]));
+  const dutyActivatedAtMs = dutyCtx?.activatedAt ? Date.parse(dutyCtx.activatedAt) : NaN;
+  const watchedList = Object.values(watchedMap)
+    .map(item => {
+      const live = liveSessionMap.get(item.topicKey);
+      return {
+        ...item,
+        isWorking: live ? live.isWorking : (item.lastTurn === 'working' || item.lastTaskKind === 'working'),
+        isStaleWorking: live ? Boolean(live.isStaleWorking) : Boolean(item.isStaleWorking),
+        elapsedSeconds: live && Number.isFinite(live.elapsedSeconds) ? live.elapsedSeconds : item.elapsedSeconds,
+        previewBotText: live?.previewBotText || item.previewBotText,
+        previewUserText: live?.previewUserText || item.previewUserText,
+      };
+    })
+    .sort((a, b) => {
+      const rank = (x) => {
+        if (x.terminalState === 'needs_you' || x.terminalState === 'interrupted') return 0;
+        if (!x.terminalState && x.isWorking && !x.isStaleWorking) return 1;
+        if (x.terminalState && !x.notifiedAt) return 2;
+        if (!x.terminalState && x.everSeenWorking === false) return 3;
+        if (!x.terminalState && x.isStaleWorking) return 4;
+        return 5;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return String(b.addedAt || '').localeCompare(String(a.addedAt || ''));
+    });
   const bots = data?.observed?.bots ?? [];
   const history = state?.history ?? [];
+  const visibleSessions = onlyUnwatched ? sessions.filter(s => !watchedMap[s.topicKey]) : sessions;
+  const quotaExhausted = Boolean(dutyCtx?.active && dutyCtx.maxAlerts > 0 && dutyCtx.alertsSent >= dutyCtx.maxAlerts);
 
   // Build chatId -> displayName map from Botmux /api/groups?view=names + active sessions
   const groupNameMap = new Map();
@@ -192,11 +240,18 @@ export default function WatchmanDashboard({ api }) {
     // Header & Hero Control
     h('div', { style: { ...cardStyle, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 } },
       h('div', null,
-        h('div', { style: { fontSize: 19, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 10 } },
+        h('div', { style: { fontSize: 19, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           '🛡️ Watchman 值守哨兵',
           renderBadge(dutyCtx?.active
             ? { text: dutyCtx.label, bg: '#16a34a22', color: '#16a34a' }
             : { text: '待机中', bg: '#64748b22', color: '#64748b' }),
+          quotaExhausted
+            ? renderBadge({
+              text: `⚠️ 本时段提醒上限已用尽 (${dutyCtx.alertsSent}/${dutyCtx.maxAlerts})，可在规则页改为 0 不限`,
+              bg: '#ea580c22',
+              color: '#ea580c',
+            })
+            : null,
         ),
         h('div', { style: { fontSize: 13, opacity: 0.78, marginTop: 6 } },
           `已打标 ${watchedList.length} 个话题 ｜ 在线 Bot ${bots.length} 个 ｜ 上次轮询：${data?.lastPollAt ? new Date(data.lastPollAt).toLocaleTimeString() : '尚未轮询'}`,
@@ -282,74 +337,17 @@ export default function WatchmanDashboard({ api }) {
         watchedList.length === 0
           ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '暂无已打标话题。可在下方活跃会话列表一键勾选，或在飞书话题里直接发 /watch。')
           : h('div', { style: { display: 'grid', gap: 8 } },
-            watchedList.map(item => h('div', {
-              key: item.topicKey,
-              style: {
-                display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
-                padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
-              },
-            },
-              h('div', { style: { minWidth: 0 } },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-                  renderBadge(statusBadge(item)),
-                  item.priority === 'high' ? renderBadge({ text: '🔥 高优', bg: '#ef444422', color: '#ef4444' }) : null,
-                  item.source === 'auto-watch' ? renderBadge({ text: '自动打标', bg: '#8b5cf622', color: '#8b5cf6' }) : null,
-                  h('span', { style: { fontSize: 12, opacity: 0.75 } },
-                    `${item.botName || item.larkAppId || 'bot'}${item.chatId && groupNameMap.get(item.chatId) ? ` · ${groupNameMap.get(item.chatId)}` : ''}`),
-                  item.feishuThreadLink
-                    ? h('a', { href: item.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, item.title)
-                    : h('span', { style: { fontWeight: 600 } }, item.title),
-                ),
-                item.terminalDetail || item.previewBotText || item.previewUserText
-                  ? h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } },
-                    item.previewBotText || item.terminalDetail || `最新提问：${item.previewUserText}`)
-                  : null,
-              ),
-              h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
-                h('button', {
-                  disabled: busy,
-                  style: btnStyle('default'),
-                  onClick: () => runAction(
-                    () => callApi('/api/watch', {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify({
-                        action: 'priority',
-                        topicKey: item.topicKey,
-                        priority: item.priority === 'high' ? 'normal' : 'high',
-                      }),
-                    }),
-                    '已切换优先级',
-                  ),
-                }, item.priority === 'high' ? '降为普通' : '设为高优'),
-                h('button', {
-                  disabled: busy,
-                  style: btnStyle('default'),
-                  onClick: () => runAction(
-                    () => callApi('/api/watch', {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify({ action: 'remove', topicKey: item.topicKey }),
-                    }),
-                    '已取消打标',
-                  ),
-                }, '取消打标'),
-              ),
-            )),
-          ),
-      ),
-
-      h('div', { style: cardStyle },
-        h('div', { style: { marginBottom: 10 } },
-          h('strong', null, `本机实时活跃会话（${sessions.length}）`),
-        ),
-        sessions.length === 0
-          ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '当前没有检测到活跃会话。')
-          : h('div', { style: { display: 'grid', gap: 8 } },
-            sessions.map(s => {
-              const watched = Boolean(watchedMap[s.topicKey]);
+            watchedList.map(item => {
+              const termMs = item.terminalAt ? Date.parse(item.terminalAt) : NaN;
+              const finishedBeforeWindow = Boolean(
+                item.terminalState
+                && !item.notifiedAt
+                && Number.isFinite(dutyActivatedAtMs)
+                && Number.isFinite(termMs)
+                && termMs < dutyActivatedAtMs,
+              );
               return h('div', {
-                key: s.topicKey,
+                key: item.topicKey,
                 style: {
                   display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
                   padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
@@ -357,9 +355,89 @@ export default function WatchmanDashboard({ api }) {
               },
                 h('div', { style: { minWidth: 0 } },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-                    renderBadge(statusBadge(s)),
+                    renderBadge(statusBadge(item)),
+                    item.notifiedAt ? renderBadge({ text: '已通知', bg: '#64748b22', color: '#64748b' }) : null,
+                    finishedBeforeWindow ? renderBadge({ text: '早于本时段·不重复触发', bg: '#64748b22', color: '#64748b' }) : null,
+                    item.priority === 'high' ? renderBadge({ text: '🔥 高优', bg: '#ef444422', color: '#ef4444' }) : null,
+                    item.source === 'auto-watch' ? renderBadge({ text: '自动打标', bg: '#8b5cf622', color: '#8b5cf6' }) : null,
                     h('span', { style: { fontSize: 12, opacity: 0.75 } },
-                      `${s.botName}${s.chatId && groupNameMap.get(s.chatId) ? ` · ${groupNameMap.get(s.chatId)}` : ''} · 耗时 ${fmtDuration(s.elapsedSeconds)}`),
+                      `${item.botName || item.larkAppId || 'bot'}${item.chatId && groupNameMap.get(item.chatId) ? ` · ${groupNameMap.get(item.chatId)}` : ''}${item.isWorking && Number.isFinite(item.elapsedSeconds) ? ` · 耗时 ${fmtDuration(item.elapsedSeconds)}` : ''}`),
+                    item.feishuThreadLink
+                      ? h('a', { href: item.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, item.title)
+                      : h('span', { style: { fontWeight: 600 } }, item.title),
+                  ),
+                  item.terminalDetail || item.previewBotText || item.previewUserText
+                    ? h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } },
+                      item.previewBotText || item.terminalDetail || `最新提问：${item.previewUserText}`)
+                    : null,
+                ),
+                h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                  h('button', {
+                    disabled: busy,
+                    style: { ...btnStyle('default'), whiteSpace: 'nowrap' },
+                    onClick: () => runAction(
+                      () => callApi('/api/watch', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                          action: 'priority',
+                          topicKey: item.topicKey,
+                          priority: item.priority === 'high' ? 'normal' : 'high',
+                        }),
+                      }),
+                      '已切换优先级',
+                    ),
+                  }, item.priority === 'high' ? '降为普通' : '设为高优'),
+                  h('button', {
+                    disabled: busy,
+                    style: { ...btnStyle('default'), whiteSpace: 'nowrap' },
+                    onClick: () => runAction(
+                      () => callApi('/api/watch', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ action: 'remove', topicKey: item.topicKey }),
+                      }),
+                      '已取消打标',
+                    ),
+                  }, '取消打标'),
+                ),
+              );
+            }),
+          ),
+      ),
+
+      h('div', { style: cardStyle },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' } },
+          h('strong', null, `本机实时活跃会话（共 ${sessions.length} 个，其中 ${watchedList.length} 个已在上方打标清单）`),
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer', opacity: 0.85 } },
+            h('input', {
+              type: 'checkbox',
+              checked: onlyUnwatched,
+              onChange: e => setOnlyUnwatched(e.target.checked),
+            }),
+            '仅看未打标',
+          ),
+        ),
+        visibleSessions.length === 0
+          ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, onlyUnwatched ? '所有活跃会话都已打标。' : '当前没有检测到活跃会话。')
+          : h('div', { style: { display: 'grid', gap: 8 } },
+            visibleSessions.map(s => {
+              const watched = Boolean(watchedMap[s.topicKey]);
+              return h('div', {
+                key: s.topicKey,
+                style: {
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
+                  padding: '10px 12px', borderRadius: 8,
+                  border: watched ? '1px solid rgba(37, 99, 235, 0.35)' : '1px solid var(--border-color, rgba(128,128,128,0.2))',
+                  background: watched ? 'rgba(37, 99, 235, 0.04)' : 'transparent',
+                },
+              },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                    renderBadge(statusBadge(s)),
+                    watched ? renderBadge({ text: '已在上方清单', bg: '#2563eb22', color: '#2563eb' }) : null,
+                    h('span', { style: { fontSize: 12, opacity: 0.75 } },
+                      `${s.botName}${s.chatId && groupNameMap.get(s.chatId) ? ` · ${groupNameMap.get(s.chatId)}` : ''}${s.isWorking ? ` · 耗时 ${fmtDuration(s.elapsedSeconds)}` : ''}`),
                     s.feishuThreadLink
                       ? h('a', { href: s.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, s.title)
                       : h('span', { style: { fontWeight: 600 } }, s.title),
@@ -371,7 +449,7 @@ export default function WatchmanDashboard({ api }) {
                 ),
                 h('button', {
                   disabled: busy,
-                  style: btnStyle(watched ? 'default' : 'primary'),
+                  style: { ...btnStyle(watched ? 'default' : 'primary'), whiteSpace: 'nowrap', flexShrink: 0 },
                   onClick: () => runAction(
                     () => callApi('/api/watch', {
                       method: 'POST',
@@ -604,7 +682,7 @@ export default function WatchmanDashboard({ api }) {
                   end: '22:00',
                   level: 'app',
                   autoSnapshot: false,
-                  maxAlerts: 1,
+                  maxAlerts: 0,
                 },
               ],
             }),
@@ -753,24 +831,69 @@ export default function WatchmanDashboard({ api }) {
       h('strong', { style: { display: 'block', marginBottom: 10 } }, '最近触发与提醒记录'),
       history.length === 0
         ? h('div', { style: { opacity: 0.7, fontSize: 13 } }, '暂无触发记录。')
-        : h('div', { style: { display: 'grid', gap: 8 } },
-          history.map(entry => h('div', {
-            key: entry.id,
-            style: {
-              padding: '10px 12px', borderRadius: 8,
-              border: '1px solid var(--border-color, rgba(128,128,128,0.2))',
-              fontSize: 13,
+        : h('div', { style: { display: 'grid', gap: 10 } },
+          history.map(entry => {
+            const reasonText = REASON_LABEL_MAP[entry.reason] || entry.reason;
+            const levelText = LEVEL_LABEL_MAP[entry.level] || entry.level;
+            const entryItems = Array.isArray(entry.items) ? entry.items : [];
+            return h('div', {
+              key: entry.id,
+              style: {
+                padding: '12px 14px', borderRadius: 8,
+                border: '1px solid var(--border-color, rgba(128,128,128,0.22))',
+                fontSize: 13,
+              },
             },
-          },
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-              renderBadge(entry.ok
-                ? { text: '已送达', bg: '#16a34a22', color: '#16a34a' }
-                : { text: '失败', bg: '#dc262622', color: '#dc2626' }),
-              h('strong', null, `${entry.reason} · ${entry.level} · ${entry.itemCount} 项`),
-              h('span', { style: { opacity: 0.7, fontSize: 12 } }, `${new Date(entry.at).toLocaleString()} (${entry.method})`),
-            ),
-            entry.error ? h('div', { style: { color: '#dc2626', fontSize: 12, marginTop: 4 } }, entry.error) : null,
-          )),
+              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                renderBadge(entry.ok
+                  ? { text: '已送达', bg: '#16a34a22', color: '#16a34a' }
+                  : { text: '失败', bg: '#dc262622', color: '#dc2626' }),
+                h('strong', null, `${reasonText} · ${levelText} · 本次 ${entry.itemCount ?? entryItems.length} 项`),
+                h('span', { style: { opacity: 0.7, fontSize: 12 } },
+                  `${new Date(entry.at).toLocaleString()} (${entry.method})${entry.windowKey ? ` · ${entry.windowKey}` : ''}`),
+              ),
+              entryItems.length > 0
+                ? h('div', {
+                  style: {
+                    marginTop: 8,
+                    paddingTop: 8,
+                    borderTop: '1px dashed var(--border-color, rgba(128,128,128,0.2))',
+                    display: 'grid',
+                    gap: 6,
+                  },
+                },
+                entryItems.map((it, idx) => {
+                  const ref = liveSessionMap.get(it.topicKey) || watchedMap[it.topicKey] || null;
+                  const link = it.feishuThreadLink || ref?.feishuThreadLink || null;
+                  const chatId = it.chatId || ref?.chatId || (typeof it.topicKey === 'string' && it.topicKey.startsWith('oc_') ? it.topicKey.split(':')[0] : '');
+                  const groupName = chatId ? groupNameMap.get(chatId) : '';
+                  const isLegacyTitle = typeof it.title === 'string' && /\([0-9a-f]{8}\)$/.test(it.title);
+                  const displayTitle = (!it.title || isLegacyTitle) && ref?.title ? ref.title : (it.title || it.topicKey);
+                  const detail = it.terminalDetail || ref?.previewBotText || null;
+                  return h('div', {
+                    key: `${entry.id}-${it.topicKey || idx}`,
+                    style: { display: 'grid', gap: 2, paddingLeft: 4 },
+                  },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                      renderBadge(statusBadge({ terminalState: it.terminalState || 'completed' })),
+                      h('span', { style: { fontSize: 12, opacity: 0.75 } },
+                        `${it.botName || ref?.botName || 'bot'}${groupName ? ` · ${groupName}` : ''}`),
+                      link
+                        ? h('a', {
+                          href: link,
+                          target: '_blank',
+                          rel: 'noreferrer',
+                          style: { fontWeight: 600, color: '#2563eb', textDecoration: 'underline' },
+                        }, `${displayTitle} ↗`)
+                        : h('span', { style: { fontWeight: 600 } }, displayTitle),
+                    ),
+                    detail ? h('div', { style: { fontSize: 12, opacity: 0.72, paddingLeft: 2 } }, detail) : null,
+                  );
+                }))
+                : null,
+              entry.error ? h('div', { style: { color: '#dc2626', fontSize: 12, marginTop: 6 } }, entry.error) : null,
+            );
+          }),
         ),
     ) : null,
   );
