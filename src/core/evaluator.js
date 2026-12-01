@@ -157,7 +157,7 @@ export function classifyTerminalState(session) {
   if (!session.isWorking && (session.turn === 'idle' || session.taskKind === 'delivered' || session.taskKind === 'idle' || session.taskKind === 'unfinished')) {
     return {
       state: 'completed',
-      detail: session.taskSummary || (session.taskKind === 'unfinished' ? '已停止运行（仍有未完成 TODO）' : '已进入空闲/完成态'),
+      detail: session.taskSummary || session.previewBotText || (session.taskKind === 'unfinished' ? '已停止运行（仍有未完成 TODO）' : '已进入空闲/完成态'),
     };
   }
   return null;
@@ -242,7 +242,13 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now()) {
       item.botName = live.botName || item.botName;
       item.threadId = live.threadId || item.threadId;
       item.feishuThreadLink = live.feishuThreadLink || item.feishuThreadLink;
-      if (live.title && (!item.title || item.title.startsWith('话题 '))) {
+      if (live.previewUserText) item.previewUserText = live.previewUserText;
+      if (live.previewBotText) item.previewBotText = live.previewBotText;
+      const isFallbackTitle = !item.title
+        || item.title.startsWith('话题 ')
+        || item.title.startsWith('会话 ')
+        || /\([0-9a-f]{8}\)$/.test(item.title);
+      if (live.title && (live.hasRichTitle || isFallbackTitle)) {
         item.title = live.title;
       }
       item.lastTurn = live.turn;

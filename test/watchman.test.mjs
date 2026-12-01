@@ -114,6 +114,51 @@ test('snapshotWorkingSessions skips stale working sessions (>6h)', () => {
   assert.equal(snap.skippedStale[0].sessionId, 'zombie-1');
 });
 
+test('normalizeObservedPayload extracts clean raw.title and previewBotText and upgrades legacy titles', () => {
+  const now = Date.now();
+  const payload = {
+    observedAt: now,
+    daemons: [
+      {
+        larkAppId: 'cli_bot1',
+        probe: { status: 'ok' },
+        sessions: [
+          {
+            identity: { sessionId: 'af2bd751-1111', larkAppId: 'cli_bot1', botName: '1300 GS', chatId: 'oc_1', rootMessageId: 'om_1' },
+            turn: 'idle',
+            liveness: 'alive',
+            workingDirectory: '/home/chenjihong.daryl',
+            task: { kind: 'idle' },
+            raw: {
+              title: '<p>主题：【配置代码化1.5】发布权限排查</p>\n@1',
+              previewUserText: '@1300 GS 分析一下原因',
+              previewBotText: '已定位根因：权限缓存未刷新',
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const normalized = normalizeObservedPayload(payload, { nowMs: now });
+  assert.equal(normalized.sessions[0].title, '主题：【配置代码化1.5】发布权限排查');
+  assert.equal(normalized.sessions[0].previewBotText, '已定位根因：权限缓存未刷新');
+  assert.equal(normalized.sessions[0].hasRichTitle, true);
+
+  const state = createDefaultState();
+  state.config.debouncePolls = 1;
+  upsertWatchedTopic(state, {
+    sessionId: 'af2bd751-1111',
+    chatId: 'oc_1',
+    rootMessageId: 'om_1',
+    title: 'chenjihong.daryl (af2bd751)',
+    isWorking: true,
+  });
+  evaluateTick(state, normalized.sessions, now);
+  assert.equal(state.watched['oc_1:om_1'].title, '主题：【配置代码化1.5】发布权限排查');
+  assert.equal(state.watched['oc_1:om_1'].terminalDetail, '已定位根因：权限缓存未刷新');
+});
+
 test('evaluateTick enforces debounce, all_done, batch_n, and needs_you early alerts', () => {
   const state = createDefaultState();
   state.config.debouncePolls = 2;

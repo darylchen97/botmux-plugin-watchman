@@ -250,8 +250,9 @@ export default function WatchmanDashboard({ api }) {
                     ? h('a', { href: item.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, item.title)
                     : h('span', { style: { fontWeight: 600 } }, item.title),
                 ),
-                item.terminalDetail
-                  ? h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } }, item.terminalDetail)
+                item.terminalDetail || item.previewBotText || item.previewUserText
+                  ? h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } },
+                    item.previewBotText || item.terminalDetail || `最新提问：${item.previewUserText}`)
                   : null,
               ),
               h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
@@ -312,6 +313,10 @@ export default function WatchmanDashboard({ api }) {
                       ? h('a', { href: s.feishuThreadLink, target: '_blank', rel: 'noreferrer', style: { fontWeight: 600, color: 'inherit' } }, s.title)
                       : h('span', { style: { fontWeight: 600 } }, s.title),
                   ),
+                  s.previewBotText || s.previewUserText
+                    ? h('div', { style: { fontSize: 12, opacity: 0.72, marginTop: 4 } },
+                      s.previewBotText || `最新提问：${s.previewUserText}`)
+                    : null,
                 ),
                 h('button', {
                   disabled: busy,

@@ -9,15 +9,26 @@ export function resolveBotmuxBin() {
   return process.env.BOTMUX_BIN?.trim() || 'botmux';
 }
 
+function cleanSnippet(raw, maxLen = 80) {
+  if (typeof raw !== 'string') return '';
+  const stripped = raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*@[0-9a-zA-Z]?$/, '')
+    .trim();
+  if (!stripped) return '';
+  return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 1)}…` : stripped;
+}
+
 function summarizeTitle(session) {
-  const summary = session?.task?.summary;
-  if (typeof summary === 'string' && summary.trim()) {
-    return summary.trim().slice(0, 80);
-  }
-  const detail = session?.task?.detail;
-  if (typeof detail === 'string' && detail.trim()) {
-    return detail.trim().slice(0, 80);
-  }
+  const rawTitle = cleanSnippet(session?.raw?.title, 90);
+  if (rawTitle) return rawTitle;
+  const summary = cleanSnippet(session?.task?.summary, 90);
+  if (summary) return summary;
+  const userPreview = cleanSnippet(session?.raw?.previewUserText, 90);
+  if (userPreview) return userPreview;
+  const detail = cleanSnippet(session?.task?.detail, 90);
+  if (detail) return detail;
   const dir = session?.workingDirectory;
   if (typeof dir === 'string' && dir.trim()) {
     const base = basename(dir.trim());
@@ -83,7 +94,10 @@ export function normalizeObservedPayload(payload, options = {}) {
         taskKind,
         taskReason: s?.task?.reason ?? null,
         taskDetail: s?.task?.detail ?? null,
-        taskSummary: s?.task?.summary ?? null,
+        taskSummary: cleanSnippet(s?.task?.summary, 140) || null,
+        previewUserText: cleanSnippet(s?.raw?.previewUserText, 120) || null,
+        previewBotText: cleanSnippet(s?.raw?.previewBotText, 140) || null,
+        hasRichTitle: Boolean(cleanSnippet(s?.raw?.title, 90) || cleanSnippet(s?.task?.summary, 90) || cleanSnippet(s?.raw?.previewUserText, 90)),
         closed: Boolean(s?.closed),
         isWorking,
         isStaleWorking,
@@ -117,9 +131,9 @@ export function normalizeObservedPayload(payload, options = {}) {
 
 export async function observeActiveSessions(options = {}) {
   const bin = options.botmuxBin || resolveBotmuxBin();
-  const { stdout } = await execFileAsync(bin, ['observe', '--active', '--include-task'], {
+  const { stdout } = await execFileAsync(bin, ['observe', '--active', '--include-task', '--include-raw'], {
     timeout: options.timeoutMs ?? 15_000,
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: 16 * 1024 * 1024,
     env: process.env,
   });
   const payload = JSON.parse(stdout);
