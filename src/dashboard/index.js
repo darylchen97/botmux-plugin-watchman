@@ -277,7 +277,7 @@ export default function WatchmanDashboard({ api }) {
           style: btnStyle('primary'),
           onClick: () => runAction(
             () => callApi('/api/snapshot', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-            (res) => `快照完成：新增 ${res.addedCount} 个任务（跳过僵尸 ${res.skippedStaleCount} 个）`,
+            (res) => `快照完成：新增 ${res.addedCount} 个任务（跳过僵尸 ${res.skippedStaleCount} 个${res.skippedScheduledCount ? `，跳过定时任务 ${res.skippedScheduledCount} 个` : ''}）`,
           ),
         }, '快照当前在跑任务'),
         h('button', {
@@ -435,6 +435,7 @@ export default function WatchmanDashboard({ api }) {
                 h('div', { style: { minWidth: 0 } },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                     renderBadge(statusBadge(s)),
+                    s.isScheduled ? renderBadge({ text: '定时任务', bg: '#0ea5e922', color: '#0284c7' }) : null,
                     watched ? renderBadge({ text: '已在上方清单', bg: '#2563eb22', color: '#2563eb' }) : null,
                     h('span', { style: { fontSize: 12, opacity: 0.75 } },
                       `${s.botName}${s.chatId && groupNameMap.get(s.chatId) ? ` · ${groupNameMap.get(s.chatId)}` : ''}${s.isWorking ? ` · 耗时 ${fmtDuration(s.elapsedSeconds)}` : ''}`),
@@ -595,7 +596,7 @@ export default function WatchmanDashboard({ api }) {
             ),
           ),
           h('span', { style: { fontSize: 12, opacity: 0.72 } },
-            '命中群内新启动的非僵尸任务会自动加入清单；手动取消打标的话题不会重复复活。也可在群内发 /watchman group on 快捷加入。'),
+            '命中群内新启动的非僵尸普通任务会自动加入清单（定时任务默认跳过）；手动取消打标的话题不会重复复活。也可在群内发 /watchman group on 快捷加入。'),
         ),
         (configDraft.autoWatchMode || 'off') === 'groups' ? h('div', { style: { display: 'grid', gap: 10 } },
           h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },

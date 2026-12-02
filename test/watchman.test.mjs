@@ -116,6 +116,110 @@ test('autoWatchMode tags matching groups/all without resurrecting manually unwat
   assert.equal(state.ignoredTopics['oc_groupA:om_3'], undefined);
 });
 
+test('scheduled sessions and silent schedule turns are skipped by auto-watch/snapshot while manual watch is preserved', () => {
+  const now = Date.now();
+  const payload = {
+    observedAt: now,
+    daemons: [
+      {
+        larkAppId: 'cli_1',
+        probe: { status: 'ok' },
+        sessions: [
+          {
+            identity: { sessionId: 'sched-new', larkAppId: 'cli_1', botName: '1300 GS', chatId: 'oc_groupA', rootMessageId: 'om_sched_new' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: { creationSource: 'schedule', title: '已改名的巡检任务' },
+          },
+          {
+            identity: { sessionId: 'sched-legacy-zh', larkAppId: 'cli_1', botName: '450 MT', chatId: 'oc_groupA', rootMessageId: 'om_sched_zh' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: { title: '[定时] AI 工作环境巡检' },
+          },
+          {
+            identity: { sessionId: 'sched-legacy-en', larkAppId: 'cli_1', botName: '450 MT', chatId: 'oc_groupA', rootMessageId: 'om_sched_en' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: { title: '[Scheduled] Daily Check' },
+          },
+          {
+            identity: { sessionId: 'ordinary-bracket', larkAppId: 'cli_1', botName: '1300 GS', chatId: 'oc_groupA', rootMessageId: 'om_ordinary_bracket' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: { creationSource: 'ordinary-feishu', title: '[定时] 排查定时任务告警' },
+          },
+          {
+            identity: { sessionId: 'ordinary-silent-turn', larkAppId: 'cli_1', botName: '1300 GS', chatId: 'oc_groupA', rootMessageId: 'om_silent_turn' },
+            turn: 'working',
+            liveness: 'alive',
+            task: { kind: 'working' },
+            raw: { creationSource: 'ordinary-feishu', activeTurnSilentSchedule: true, title: '普通群任务' },
+          },
+        ],
+      },
+    ],
+  };
+
+  const normalized = normalizeObservedPayload(payload, { nowMs: now });
+  const byId = Object.fromEntries(normalized.sessions.map(s => [s.sessionId, s]));
+
+  // Detection accuracy & false-positive counterexample
+  assert.equal(byId['sched-new'].isScheduled, true);
+  assert.equal(byId['sched-legacy-zh'].isScheduled, true);
+  assert.equal(byId['sched-legacy-en'].isScheduled, true);
+  assert.equal(byId['ordinary-bracket'].isScheduled, false);
+  assert.equal(byId['ordinary-silent-turn'].isScheduled, false);
+  assert.equal(byId['ordinary-silent-turn'].isSilentScheduleTurn, true);
+
+  // snapshotWorkingSessions skips all scheduled sessions & silent schedule turns
+  const snapState = createDefaultState();
+  const snap = snapshotWorkingSessions(snapState, normalized.sessions, { nowMs: now });
+  assert.deepEqual(snap.added.map(x => x.sessionId), ['ordinary-bracket']);
+  assert.equal(snap.skippedScheduled.length, 4);
+
+  // autoWatchMode skips scheduled sessions & silent schedule turns, prunes legacy auto-watched scheduled items,
+  // preserves manually watched scheduled items, and preserves auto-watched ordinary items on a silent turn
+  const state = createDefaultState();
+  state.config.autoWatchMode = 'groups';
+  state.config.autoWatchChatIds = ['oc_groupA'];
+  state.config.debouncePolls = 1;
+  state.config.schedules = [
+    { id: 'allday', name: '全天', enabled: true, days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', level: 'phone', autoSnapshot: false, maxAlerts: 0 },
+  ];
+
+  // Pre-existing auto-watched scheduled item (like boe-meego-auth-watch before this fix)
+  upsertWatchedTopic(state, {
+    sessionId: 'sched-new', chatId: 'oc_groupA', rootMessageId: 'om_sched_new',
+    larkAppId: 'cli_1', botName: '1300 GS', title: '[定时] boe-meego-auth-watch',
+    source: 'auto-watch', addedBy: 'auto-group', isWorking: true,
+  });
+  // Explicitly manually watched scheduled item must NOT be pruned
+  upsertWatchedTopic(state, {
+    sessionId: 'sched-legacy-zh', chatId: 'oc_groupA', rootMessageId: 'om_sched_zh',
+    larkAppId: 'cli_1', botName: '450 MT', title: '[定时] AI 工作环境巡检',
+    source: 'slash', addedBy: 'ou_user', isWorking: true,
+  });
+  // Pre-existing auto-watched ordinary item currently running a silent schedule turn must NOT be pruned
+  upsertWatchedTopic(state, {
+    sessionId: 'ordinary-silent-turn', chatId: 'oc_groupA', rootMessageId: 'om_silent_turn',
+    larkAppId: 'cli_1', botName: '1300 GS', title: '普通群任务',
+    source: 'auto-watch', addedBy: 'auto-group', isWorking: true,
+  });
+
+  const tick = evaluateTick(state, normalized.sessions, now);
+  assert.equal(tick.shouldAlert, false);
+  assert.equal(state.watched['oc_groupA:om_sched_new'], undefined);
+  assert.equal(state.watched['oc_groupA:om_sched_en'], undefined);
+  assert.ok(state.watched['oc_groupA:om_ordinary_bracket']);
+  assert.ok(state.watched['oc_groupA:om_sched_zh']);
+  assert.ok(state.watched['oc_groupA:om_silent_turn']);
+});
+
 test('evaluateTick prunes closed sessions safely while preserving items if daemon is offline', () => {
   const now = Date.now();
   const state = createDefaultState();

@@ -10,6 +10,17 @@ export function resolveBotmuxBin() {
 }
 
 const EXPLICIT_TITLE_SOURCES = new Set(['user', 'agent', 'dashboard']);
+const SCHEDULED_TITLE_PREFIX_RE = /^\[(?:定时|Scheduled)\](?:\s|$)/i;
+
+export function isScheduledSession(session) {
+  const creationSource = session?.raw?.creationSource;
+  if (creationSource === 'schedule') return true;
+  // Legacy scheduled sessions created before creationSource was persisted
+  if (!creationSource && typeof session?.raw?.title === 'string') {
+    return SCHEDULED_TITLE_PREFIX_RE.test(session.raw.title.trim());
+  }
+  return false;
+}
 
 const LOW_INFO_TITLE_RE = /^(?:(?:请|麻烦|帮我|帮忙|再|先|直接|快|赶紧)?(?:分析|看|查|排查|检查|处理|修|修复|解决|解释|总结|确认|继续|重试|优化|改|核对|迁移|评估|评审|review)(?:一下|下|看|看看)?(?:这个|这里|这|原因|问题|报错|报错原因|错误|日志|情况|结果|吗)?|(?:看不懂|没看懂|不太懂|什么意思|啥意思|为什么|怎么回事|咋回事|怎么了|不行|可以|收到|好的|好|行|ok|yes|no|done|确认|继续|补上|迁移一下|合并转发|合并转发消息))$/i;
 
@@ -329,6 +340,9 @@ export function normalizeObservedPayload(payload, options = {}) {
         previewUserText: cleanSnippet(s?.raw?.previewUserText, 120) || null,
         previewBotText: cleanSnippet(s?.raw?.previewBotText, 140) || null,
         hasRichTitle: resolvedTitle.hasRichTitle,
+        creationSource: s?.raw?.creationSource ?? null,
+        isScheduled: isScheduledSession(s),
+        isSilentScheduleTurn: s?.raw?.activeTurnSilentSchedule === true,
         closed: Boolean(s?.closed),
         isWorking,
         isStaleWorking,

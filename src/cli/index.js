@@ -120,6 +120,7 @@ export default {
         ok: true,
         addedCount: data.addedCount,
         skippedStaleCount: data.skippedStaleCount,
+        skippedScheduledCount: data.skippedScheduledCount ?? 0,
         watchedCount: Object.keys(data.state.watched).length,
       }, null, 2);
     },

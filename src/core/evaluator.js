@@ -1,6 +1,12 @@
 import { makeTopicKey } from './store.js';
 import { isWeakTitle } from './observe.js';
 
+const AUTO_TAGGED_SOURCES = new Set(['auto-watch', 'auto-snapshot', 'schedule-snapshot']);
+
+function shouldSkipAutoTagging(session) {
+  return Boolean(session?.isScheduled || session?.isSilentScheduleTurn);
+}
+
 function parseHHMM(hhmm) {
   if (typeof hhmm !== 'string') return null;
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
@@ -185,12 +191,17 @@ export function snapshotWorkingSessions(state, observedSessions, options = {}) {
   const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
   const added = [];
   const skippedStale = [];
+  const skippedScheduled = [];
   const excludeTopicKeys = new Set(options.excludeTopicKeys ?? []);
 
   for (const s of observedSessions) {
     if (!isBotAllowed(s.larkAppId, state.config)) continue;
     if (!s.isWorking) continue;
     if (excludeTopicKeys.has(s.topicKey)) continue;
+    if (shouldSkipAutoTagging(s)) {
+      skippedScheduled.push(s);
+      continue;
+    }
     if (s.isStaleWorking) {
       skippedStale.push(s);
       continue;
@@ -224,7 +235,7 @@ export function snapshotWorkingSessions(state, observedSessions, options = {}) {
     added.push(entry);
   }
 
-  return { added, skippedStale };
+  return { added, skippedStale, skippedScheduled };
 }
 
 export function applyAutoWatch(state, observedSessions, nowMs = Date.now()) {
@@ -238,6 +249,7 @@ export function applyAutoWatch(state, observedSessions, nowMs = Date.now()) {
 
   for (const s of observedSessions) {
     if (!s.isWorking || s.isStaleWorking) continue;
+    if (shouldSkipAutoTagging(s)) continue;
     if (!isBotAllowed(s.larkAppId, state.config)) continue;
     if (mode === 'groups' && (!s.chatId || !allowedChats.has(s.chatId))) continue;
     if (state.watched[s.topicKey]) continue;
@@ -325,6 +337,11 @@ export function evaluateTick(state, observedSessions, nowMs = Date.now(), option
   for (const item of Object.values(state.watched)) {
     const live = findObservedSession(item, observedSessions);
     if (live) {
+      // Automatically prune previously auto-tagged scheduled tasks (preserve explicit manual /watch or dashboard tags)
+      if (live.isScheduled && AUTO_TAGGED_SOURCES.has(item.source)) {
+        keysToRemove.push(item.topicKey);
+        continue;
+      }
       item.sessionId = live.sessionId || item.sessionId;
       item.larkAppId = live.larkAppId || item.larkAppId;
       item.botName = live.botName || item.botName;

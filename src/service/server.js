@@ -125,7 +125,7 @@ function enableManualDuty({ level, autoSnapshot = true, excludeTopicKeys = [] } 
     ? computeNextDeadlineIso(state.config.deadlineTime)
     : null;
 
-  let snapshotResult = { added: [], skippedStale: [] };
+  let snapshotResult = { added: [], skippedStale: [], skippedScheduled: [] };
   if (autoSnapshot && state.config.autoSnapshotOnEmptyWatch && Object.keys(state.watched).length === 0) {
     snapshotResult = snapshotWorkingSessions(state, lastObserved.sessions, {
       excludeTopicKeys,
@@ -390,9 +390,13 @@ async function handleSlashCommand(reqBody) {
         addedBy: senderOpenId || 'slash',
       });
       state = saveState(state);
+      const skipNotes = [];
+      if (snap.skippedStale.length) skipNotes.push(`${snap.skippedStale.length} 个超长挂起会话`);
+      if (snap.skippedScheduled.length) skipNotes.push(`${snap.skippedScheduled.length} 个定时任务`);
+      const skipSuffix = skipNotes.length ? `（已跳过 ${skipNotes.join('、')}）` : '';
       notice = snap.added.length > 0
-        ? `已新增快照 ${snap.added.length} 个正在运行的任务${snap.skippedStale.length ? `（已跳过 ${snap.skippedStale.length} 个超长挂起会话）` : ''}。`
-        : `未发现新的活跃运行中任务${snap.skippedStale.length ? `（已跳过 ${snap.skippedStale.length} 个超长挂起会话）` : ''}。`;
+        ? `已新增快照 ${snap.added.length} 个正在运行的任务${skipSuffix}。`
+        : `未发现新的活跃运行中任务${skipSuffix}。`;
     } else if (sub === 'clear') {
       let removed = 0;
       for (const [key, item] of Object.entries(state.watched)) {
@@ -615,6 +619,7 @@ const server = createServer(async (req, res) => {
         ...buildApiStatePayload(),
         addedCount: snap.added.length,
         skippedStaleCount: snap.skippedStale.length,
+        skippedScheduledCount: snap.skippedScheduled.length,
       });
       return;
     }
